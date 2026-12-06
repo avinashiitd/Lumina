@@ -6,6 +6,20 @@ Native Android TV shelf and media player for Stremio-compatible add-ons, built w
 
 Lumina is a remote-first, bring-your-own-source TV app with local profiles, saved watch progress, hardware-aware stream ranking, and power-loss-resilient local storage. It does not include a torrent client—sources that only expose a torrent infoHash are shown as unavailable, and peer-to-peer add-ons require confirmation before install.
 
+## Screenshots
+
+| Home | Movie Details |
+| :---: | :---: |
+| ![Home](screenshots/01-home.png) | ![Movie Details](screenshots/02-details.png) |
+
+| Series Details | Discover |
+| :---: | :---: |
+| ![Series Details](screenshots/03-series-details.png) | ![Discover](screenshots/04-discover.png) |
+
+| Search | Settings |
+| :---: | :---: |
+| ![Search](screenshots/05-search.png) | ![Settings](screenshots/06-settings.png) |
+
 ---
 
 ## Key Features
