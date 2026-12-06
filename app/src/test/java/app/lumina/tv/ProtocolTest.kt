@@ -159,11 +159,11 @@ class ProtocolTest {
         val file = File(dir, "lumina-state.json")
         val store = LuminaStore(file)
         val first = AppState(
-            profiles = listOf(Profile("p1", "Avinash", null, "#FFE6B15A")),
+            profiles = listOf(Profile("p1", "TestUser", null, "#FFE6B15A")),
             activeProfileId = "p1",
         )
         val second = first.copy(
-            profiles = listOf(Profile("p1", "Avinash", null, "#FFE6B15A", Settings(autoplayFirstStream = true))),
+            profiles = listOf(Profile("p1", "TestUser", null, "#FFE6B15A", Settings(autoplayFirstStream = true))),
         )
         // First write populates primary; second write rotates primary -> .bak and updates primary.
         store.write(first)
@@ -172,7 +172,7 @@ class ProtocolTest {
         // Simulate sudden power loss leaving a 0-byte primary file.
         file.writeText("")
         val recovered = store.read()
-        assertEquals("Avinash", recovered.profile()?.name)
+        assertEquals("TestUser", recovered.profile()?.name)
         // Primary file should be healed automatically on read.
         assertTrue(file.length() > 10L)
         dir.deleteRecursively()

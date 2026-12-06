@@ -68,7 +68,7 @@ Lumina is a remote-first, bring-your-own-source TV app with local profiles, save
 Requires **JDK 17** and the **Android SDK**.
 
 ```bash
-cd /Users/avinash/Projects/lumina-tv/lumina-v2
+cd Lumina
 export JAVA_HOME="$(/usr/libexec/java_home -v 17 2>/dev/null || echo /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home)"
 ./gradlew :app:testDebugUnitTest :app:assembleRelease && cp app/build/outputs/apk/release/app-release.apk dist/Lumina-tv.apk
 ```
