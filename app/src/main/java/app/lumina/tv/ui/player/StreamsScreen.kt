@@ -324,7 +324,8 @@ fun StreamsScreen(
                                 onClick = { selectedQuality = null },
                             )
                         }
-                        items(QualityOptions, key = { "quality-$it" }) { quality ->
+                        val availableQualities = QualityOptions.filter { q -> (qualityCounts[q] ?: 0) > 0 || selectedQuality == q }
+                        items(availableQualities, key = { "quality-$it" }) { quality ->
                             val count = qualityCounts[quality] ?: 0
                             LuminaChip(
                                 label = "$quality ($count)",

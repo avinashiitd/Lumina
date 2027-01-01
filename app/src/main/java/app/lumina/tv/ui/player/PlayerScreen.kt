@@ -101,11 +101,14 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -123,6 +126,7 @@ import app.lumina.tv.data.streamReleaseName
 import app.lumina.tv.data.streamResolutionRank
 import app.lumina.tv.data.ProgressEntry
 import app.lumina.tv.data.VideoRef
+import app.lumina.tv.data.upcomingAfter
 import app.lumina.tv.ui.asClock
 import app.lumina.tv.ui.components.EmptyState
 import app.lumina.tv.ui.components.LuminaButton
@@ -151,8 +155,10 @@ import app.lumina.tv.ui.theme.Overscan
 import app.lumina.tv.ui.theme.Radius
 import app.lumina.tv.ui.theme.Space
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -184,22 +190,27 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
     val seekFocus = remember { FocusRequester() }
     val playFocus = remember { FocusRequester() }
     val nextFocus = remember { FocusRequester() }
+    val errorRetryFocus = remember { FocusRequester() }
     var subOffsetMs by remember(request.videoId) { mutableStateOf(0L) }
-    val subOffsetRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    val subOffsetRef = remember { AtomicLong(0L) }
     LaunchedEffect(subOffsetMs) { subOffsetRef.set(subOffsetMs) }
-    val audioOffsetRef = remember { java.util.concurrent.atomic.AtomicLong(repo.state.value.settings().audioOffsetMs.toLong()) }
+    val audioOffsetRef = remember { AtomicLong(repo.state.value.settings().audioOffsetMs.toLong()) }
+    val lastKnownPosRef = remember { AtomicLong(request.resumeMs.coerceAtLeast(0L)) }
+    val lastKnownDurRef = remember { AtomicLong(0L) }
     val exo = remember {
         val appCtx = context.applicationContext
-        // Fast first-frame startup (500ms) + time-prioritized buffering + 30-45s RAM back-buffer for instant rewind.
+        // Fast first-frame startup (500ms) + 64MB RAM cap + 30-45s back-buffer for instant rewind.
         val loadControl = if (repo.state.value.settings().bufferProfile == "long") {
             DefaultLoadControl.Builder()
                 .setBufferDurationsMs(45_000, 150_000, 800, 2_000)
+                .setTargetBufferBytes(64 * 1024 * 1024)
                 .setBackBuffer(45_000, true)
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
         } else {
             DefaultLoadControl.Builder()
                 .setBufferDurationsMs(20_000, 60_000, 500, 1_500)
+                .setTargetBufferBytes(64 * 1024 * 1024)
                 .setBackBuffer(30_000, true)
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
@@ -254,6 +265,7 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
         ExoPlayer.Builder(appCtx, renderersFactory)
             .setTrackSelector(trackSelector)
             .setAudioAttributes(movieAudio, true)
+            .setHandleAudioBecomingNoisy(true)
             .setLoadControl(loadControl)
             .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
@@ -285,6 +297,15 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
     var countdown by remember { mutableIntStateOf(-1) }
     var cue by remember { mutableIntStateOf(0) }
     var cueSeconds by remember { mutableIntStateOf(8) }
+    var upNextPromptVisible by remember(request.videoId) { mutableStateOf(false) }
+    var upNextDismissed by remember(request.videoId) { mutableStateOf(false) }
+    var prefetchedNextId by remember(request.videoId) { mutableStateOf<String?>(null) }
+    var prefetchedNextResolvedId by remember(request.videoId) { mutableStateOf<String?>(null) }
+    var prefetchedNextOffers by remember(request.videoId) { mutableStateOf<List<StreamOffer>>(emptyList()) }
+    var prefetchingNext by remember(request.videoId) { mutableStateOf(false) }
+    var loadingNextEpisode by remember(request.videoId) { mutableStateOf(false) }
+    var loadingNextHint by remember(request.videoId) { mutableStateOf<String?>(null) }
+    var nextEpisodeJob by remember { mutableStateOf<Job?>(null) }
     var tracks by remember { mutableStateOf<Tracks?>(null) }
     var autoPickedSubForUrl by remember { mutableStateOf<String?>(null) }
     var subFallbackTries by remember(request.videoId) { mutableIntStateOf(0) }
@@ -299,11 +320,24 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
     var subBottomPercent by remember { mutableIntStateOf(repo.state.value.settings().subtitleBottomPercent.coerceIn(0, 30)) }
     var controlHint by remember { mutableStateOf("") }
     var hold by remember { mutableIntStateOf(0) }
+    var endedHandledForVideoId by remember { mutableStateOf<String?>(null) }
+    var ioRetryCount by remember(request.url) { mutableIntStateOf(0) }
+    var quickScrubVisible by remember { mutableStateOf(false) }
+    var quickScrubHideJob by remember { mutableStateOf<Job?>(null) }
 
-    fun save(current: PlaybackRequest) {
-        val pos = exo.currentPosition.coerceAtLeast(0L)
-        val dur = exo.duration.coerceAtLeast(0L)
-        if (pos < 3_000L && dur <= 0L) return
+    fun save(current: PlaybackRequest, ended: Boolean = false, useCachedPos: Boolean = false) {
+        val pos = if (useCachedPos) {
+            lastKnownPosRef.get().coerceAtLeast(0L)
+        } else {
+            runCatching { exo.currentPosition.coerceAtLeast(0L) }.getOrElse { lastKnownPosRef.get().coerceAtLeast(0L) }
+        }
+        val dur = if (useCachedPos) {
+            lastKnownDurRef.get().coerceAtLeast(0L)
+        } else {
+            runCatching { exo.duration.coerceAtLeast(0L) }.getOrElse { lastKnownDurRef.get().coerceAtLeast(0L) }
+        }
+        if (!ended && pos < 3_000L && dur <= 0L) return
+        val finished = ended || (dur > 0L && pos >= (dur * 0.9).toLong())
         repo.saveProgress(
             ProgressEntry(
                 metaId = current.metaId,
@@ -315,12 +349,16 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
                 videoTitle = current.videoTitle,
                 season = current.season,
                 episode = current.episode,
-                positionMs = pos,
+                positionMs = if (ended && dur > 0L) dur else pos,
                 durationMs = dur.coerceAtLeast(0L),
                 updatedAt = System.currentTimeMillis(),
                 lastUrl = current.url,
+                watched = finished,
             ),
         )
+        if (finished && current.upcoming.isNotEmpty()) {
+            repo.queueUpNext(current, current.upcoming.first())
+        }
     }
 
     fun stillWaiting(): Boolean =
@@ -362,7 +400,9 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
             .setSubtitleConfigurations(subtitles)
             .build()
         val extractors = DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
-        val source = DefaultMediaSourceFactory(dataSource, extractors).createMediaSource(item)
+        val source = DefaultMediaSourceFactory(dataSource, extractors)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(4))
+            .createMediaSource(item)
         exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
@@ -383,6 +423,7 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playing = isPlaying
+                if (isPlaying) ioRetryCount = 0
                 waiting = stillWaiting()
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -472,6 +513,17 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
                 }
             }
             override fun onPlayerError(playbackError: PlaybackException) {
+                val transientIo = playbackError.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    playbackError.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    playbackError.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+                    playbackError.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                val resumeAt = lastKnownPosRef.get().coerceAtLeast(request.resumeMs)
+                if (transientIo && ioRetryCount < 1) {
+                    ioRetryCount += 1
+                    error = "Reconnecting…"
+                    play(request.copy(resumeMs = resumeAt))
+                    return
+                }
                 val next = request.fallbacks.firstOrNull()
                 val fallback = repo.state.value.settings().streamFallback
                 if (next != null && fallback) {
@@ -480,7 +532,7 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
                         url = next.url,
                         headers = next.headers,
                         fallbacks = request.fallbacks.drop(1),
-                        resumeMs = exo.currentPosition.coerceAtLeast(0L),
+                        resumeMs = resumeAt,
                     )
                     request = advanced
                     play(advanced)
@@ -495,14 +547,17 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
             }
             override fun onPlaybackStateChanged(state: Int) {
                 waiting = stillWaiting()
-                if (
-                    state == Player.STATE_ENDED &&
-                    countdown < 0 &&
-                    request.upcoming.isNotEmpty() &&
-                    repo.state.value.settings().autoplayNext
-                ) {
-                    cueSeconds = repo.state.value.settings().bingeSeconds.coerceIn(3, 60)
-                    cue += 1
+                if (state == Player.STATE_ENDED && endedHandledForVideoId != request.videoId) {
+                    endedHandledForVideoId = request.videoId
+                    save(request, ended = true)
+                    if (
+                        countdown < 0 &&
+                        request.upcoming.isNotEmpty() &&
+                        repo.state.value.settings().autoplayNext
+                    ) {
+                        cueSeconds = repo.state.value.settings().bingeSeconds.coerceIn(3, 60)
+                        cue += 1
+                    }
                 }
             }
         }
@@ -510,6 +565,9 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
         val window = (context as? Activity)?.window
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose {
+            nextEpisodeJob?.cancel()
+            // Save progress BEFORE releasing ExoPlayer so last position is never lost.
+            save(request, useCachedPos = true)
             exo.removeListener(listener)
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             gain.release()
@@ -534,22 +592,71 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            save(request)
         }
     }
     LaunchedEffect(gainDb) { gain.apply(gainDb) }
+    // Hydrate upcoming episodes when resumed directly from Continue Watching so Autoplay Next works.
+    LaunchedEffect(request.videoId) {
+        if (request.type == "series" && request.upcoming.isEmpty()) {
+            val meta = runCatching { repo.meta(request.type, request.metaId) }.getOrNull()
+            val hydrated = meta?.upcomingAfter(request.videoId).orEmpty()
+            if (hydrated.isNotEmpty() && request.upcoming.isEmpty()) {
+                val updated = request.copy(upcoming = hydrated)
+                request = updated
+                repo.armedPlayback = updated
+            }
+        }
+    }
+    LaunchedEffect(showControls) {
+        if (showControls) {
+            position = lastKnownPosRef.get().coerceAtLeast(0L)
+            buffered = runCatching { exo.bufferedPosition.coerceAtLeast(0L) }.getOrDefault(buffered)
+            duration = lastKnownDurRef.get().coerceAtLeast(0L)
+        }
+    }
     LaunchedEffect(request.videoId) {
         pendingSeekMs = null
         seekOriginMs = null
         seekCommitJob?.cancel()
+        endedHandledForVideoId = null
+        ioRetryCount = 0
+        lastKnownPosRef.set(request.resumeMs.coerceAtLeast(0L))
+        lastKnownDurRef.set(0L)
         play(request)
         var ticks = 0
         while (true) {
-            if (pendingSeekMs == null) {
-                position = exo.currentPosition.coerceAtLeast(0L)
+            val curPos = exo.currentPosition.coerceAtLeast(0L)
+            val curDur = exo.duration.coerceAtLeast(0L)
+            lastKnownPosRef.set(curPos)
+            if (curDur > 0L) lastKnownDurRef.set(curDur)
+            val settings = repo.state.value.settings()
+            if (
+                request.upcoming.isNotEmpty() &&
+                settings.autoplayNext &&
+                !upNextDismissed &&
+                !upNextPromptVisible &&
+                countdown < 0 &&
+                !loadingNextEpisode &&
+                curDur > 60_000L &&
+                curPos > 10_000L
+            ) {
+                val triggered = if (settings.nextEpisodeTriggerMode == "percent") {
+                    val pct = settings.nextEpisodeTriggerValue.coerceIn(50, 99)
+                    (curPos.toDouble() / curDur.toDouble()) * 100.0 >= pct.toDouble()
+                } else {
+                    val remSec = ((curDur - curPos) / 1000L).coerceAtLeast(0L)
+                    remSec <= settings.nextEpisodeTriggerValue.coerceIn(10, 300).toLong()
+                }
+                if (triggered) {
+                    upNextPromptVisible = true
+                }
             }
-            buffered = exo.bufferedPosition.coerceAtLeast(0L)
-            duration = exo.duration.coerceAtLeast(0L)
+            // Only push Compose state updates when chrome or quick-scrub is visible to keep 4K playback jank-free.
+            if (showControls || activeDrawer != null || countdown >= 0 || quickScrubVisible || pendingSeekMs != null) {
+                if (pendingSeekMs == null) position = curPos
+                buffered = exo.bufferedPosition.coerceAtLeast(0L)
+                duration = curDur
+            }
             val nowPlaying = exo.isPlaying
             if (playing != nowPlaying) playing = nowPlaying
             delay(500)
@@ -558,8 +665,10 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
             if (ticks % 30 == 0) save(request)
         }
     }
-    LaunchedEffect(showControls, activeDrawer, countdown) {
-        val chrome = showControls || activeDrawer != null || countdown >= 0
+    val showErrorDialog = error != null && !waiting && activeDrawer == null
+    val showUpNextCard = (upNextPromptVisible || countdown >= 0) && request.upcoming.isNotEmpty() && activeDrawer == null && !showErrorDialog && !loadingNextEpisode
+    LaunchedEffect(showControls, activeDrawer, showUpNextCard, showErrorDialog) {
+        val chrome = showControls || activeDrawer != null || showUpNextCard || showErrorDialog
         if (!chrome) {
             runCatching { rootFocus.requestFocus() }
             return@LaunchedEffect
@@ -567,12 +676,38 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
         delay(80)
         when {
             activeDrawer != null -> Unit
-            countdown >= 0 -> nextFocus.requestFocusWhenReady(attempts = 8)
+            showErrorDialog -> errorRetryFocus.requestFocusWhenReady(attempts = 8)
+            showUpNextCard && !showControls -> nextFocus.requestFocusWhenReady(attempts = 8)
             showControls -> seekFocus.requestFocusWhenReady(attempts = 8)
         }
     }
-    LaunchedEffect(countdown >= 0) {
-        if (countdown >= 0) showControls = true
+    val nextEpisode = request.upcoming.firstOrNull()
+    LaunchedEffect(request.videoId, nextEpisode?.videoId, upNextPromptVisible) {
+        val next = nextEpisode ?: return@LaunchedEffect
+        if (!upNextPromptVisible) return@LaunchedEffect
+        if (prefetchedNextId == next.videoId && (prefetchedNextOffers.isNotEmpty() || prefetchingNext)) return@LaunchedEffect
+        prefetchedNextId = next.videoId
+        prefetchingNext = true
+        repo.prefetchSubtitles(request.type, next.videoId)
+        val device = DeviceProfileProbe.inspect(context)
+        val settings = repo.state.value.settings()
+        val preferredSubLang = if (settings.openSubtitles) settings.subtitleLang else ""
+        val (resolvedId, playable) = resolveNextEpisodeOffers(
+            repo = repo,
+            type = request.type,
+            metaId = request.metaId,
+            currentVideoId = request.videoId,
+            next = next,
+            device = device,
+            preferredSubLang = preferredSubLang,
+            cleanSdh = settings.cleanSdh,
+        )
+        if (prefetchedNextId == next.videoId) {
+            prefetchedNextResolvedId = resolvedId
+            prefetchedNextOffers = playable
+            if (resolvedId != next.videoId) repo.prefetchSubtitles(request.type, resolvedId)
+        }
+        prefetchingNext = false
     }
     LaunchedEffect(request.videoId, request.contentRating) {
         certificate = request.contentRating
@@ -595,6 +730,88 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
         delay(ControlsHideMs)
         if (exo.isPlaying && activeDrawer == null && countdown < 0) showControls = false
     }
+    fun playNextEpisodeNow(targetUpcoming: List<VideoRef> = request.upcoming) {
+        val next = targetUpcoming.firstOrNull() ?: return
+        nextEpisodeJob?.cancel()
+        countdown = -1
+        upNextPromptVisible = false
+        activeDrawer = null
+        error = null
+        loadingNextEpisode = true
+        val epLabel = listOfNotNull(
+            if (next.season != null && next.episode != null) "S${next.season} E${next.episode}" else null,
+            next.title?.takeIf { it.isNotBlank() },
+        ).joinToString(" · ").ifBlank { "next episode" }
+        loadingNextHint = "Finding stream for $epLabel…"
+        waiting = true
+        if (exo.isPlaying) exo.pause()
+        nextEpisodeJob = scope.launch {
+            val device = DeviceProfileProbe.inspect(context)
+            val settings = repo.state.value.settings()
+            val preferredSubLang = if (settings.openSubtitles) settings.subtitleLang else ""
+            val cleanSdh = settings.cleanSdh
+            val (resolvedId, playable) = if (prefetchedNextId == next.videoId && prefetchedNextOffers.isNotEmpty()) {
+                (prefetchedNextResolvedId ?: next.videoId) to prefetchedNextOffers
+            } else {
+                resolveNextEpisodeOffers(
+                    repo = repo,
+                    type = request.type,
+                    metaId = request.metaId,
+                    currentVideoId = request.videoId,
+                    next = next,
+                    device = device,
+                    preferredSubLang = preferredSubLang,
+                    cleanSdh = cleanSdh,
+                )
+            }
+            val offer = playable.firstOrNull()
+            if (offer == null) {
+                loadingNextEpisode = false
+                loadingNextHint = null
+                waiting = false
+                error = "No direct stream found for $epLabel."
+                showControls = true
+                return@launch
+            }
+            loadingNextHint = "Starting $epLabel…"
+            val nextRequest = runCatching {
+                repo.playbackFrom(
+                    offer = offer,
+                    type = request.type,
+                    metaId = request.metaId,
+                    name = request.title,
+                    poster = request.poster,
+                    background = request.background,
+                    videoId = resolvedId,
+                    videoTitle = next.title,
+                    season = next.season,
+                    episode = next.episode,
+                    resumeMs = 0L,
+                    upcoming = targetUpcoming.drop(1),
+                    fallbacks = playable.drop(1).mapNotNull { candidate ->
+                        candidate.source.directUrl?.let { app.lumina.tv.data.DirectSource(it, candidate.source.headers) }
+                    },
+                    contentRating = request.contentRating,
+                    year = request.year,
+                    autoSelected = true,
+                )
+            }.getOrNull()
+            loadingNextEpisode = false
+            loadingNextHint = null
+            if (nextRequest == null) {
+                waiting = false
+                error = "Couldn't start $epLabel."
+                showControls = true
+                return@launch
+            }
+            save(request, ended = true)
+            prefetchedNextId = null
+            prefetchedNextResolvedId = null
+            prefetchedNextOffers = emptyList()
+            repo.armedPlayback = nextRequest
+            request = nextRequest
+        }
+    }
     LaunchedEffect(cue) {
         if (cue == 0) return@LaunchedEffect
         var left = cueSeconds
@@ -604,61 +821,7 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
             if (countdown < 0) return@LaunchedEffect
             left -= 1
         }
-        val next = request.upcoming.firstOrNull()
-        if (next == null) {
-            countdown = -1
-            return@LaunchedEffect
-        }
-        val device = DeviceProfileProbe.inspect(context)
-        val settings = repo.state.value.settings()
-        val preferredSubLang = if (settings.openSubtitles) settings.subtitleLang else ""
-        val cleanSdh = settings.cleanSdh
-        val offers = runCatching { repo.streams(request.type, next.videoId) }.getOrDefault(emptyList())
-        val playable = offers
-            .filter { it.source.directUrl != null }
-            .sortedWith(
-                compareByDescending<app.lumina.tv.data.StreamOffer> {
-                    streamDeviceScore(it.source, device, preferredSubLang, cleanSdh)
-                }
-                    .thenByDescending { streamResolutionRank(it.source) }
-                    .thenByDescending { streamEstimatedBytes(it.source) },
-            )
-        val offer = playable.firstOrNull()
-        if (offer == null) {
-            error = "The next episode has no direct link."
-            countdown = -1
-            return@LaunchedEffect
-        }
-        val nextRequest = runCatching {
-            repo.playbackFrom(
-                offer = offer,
-                type = request.type,
-                metaId = request.metaId,
-                name = request.title,
-                poster = request.poster,
-                background = request.background,
-                videoId = next.videoId,
-                videoTitle = next.title,
-                season = next.season,
-                episode = next.episode,
-                resumeMs = 0L,
-                upcoming = request.upcoming.drop(1),
-                fallbacks = playable.drop(1).mapNotNull { candidate ->
-                    candidate.source.directUrl?.let { app.lumina.tv.data.DirectSource(it, candidate.source.headers) }
-                },
-                contentRating = request.contentRating,
-                year = request.year,
-                autoSelected = true,
-            )
-        }.getOrNull()
-        if (nextRequest == null) {
-            countdown = -1
-            return@LaunchedEffect
-        }
-        save(request)
-        countdown = -1
-        repo.armedPlayback = nextRequest
-        request = nextRequest
+        playNextEpisodeNow()
     }
 
     fun commitPendingSeek() {
@@ -722,15 +885,32 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
         }
     }
 
-    BackHandler(enabled = showControls || activeDrawer != null || countdown >= 0) {
+    BackHandler(enabled = showControls || activeDrawer != null || showUpNextCard || quickScrubVisible) {
         when {
             activeDrawer != null -> activeDrawer = null
-            countdown >= 0 -> countdown = -1
-            else -> showControls = false
+            showUpNextCard -> {
+                countdown = -1
+                upNextPromptVisible = false
+                upNextDismissed = true
+            }
+            showControls -> showControls = false
+            quickScrubVisible -> quickScrubVisible = false
         }
     }
 
-    val barsVisible = (showControls || error != null) && activeDrawer == null
+    fun triggerQuickScrub(direction: Int, repeat: Int) {
+        val curDur = exo.duration.takeIf { it > 0L } ?: lastKnownDurRef.get()
+        if (curDur > 0L) duration = curDur
+        seekBy(direction, repeat)
+        quickScrubVisible = true
+        quickScrubHideJob?.cancel()
+        quickScrubHideJob = scope.launch {
+            delay(1_400L)
+            quickScrubVisible = false
+        }
+    }
+
+    val barsVisible = showControls && !showErrorDialog && activeDrawer == null
     val remaining = (duration - position).coerceAtLeast(0L)
     val endsAt = remember(remaining, speed, duration) {
         if (duration <= 0L) null else {
@@ -750,12 +930,12 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
             .background(Color.Black)
             .focusRequester(rootFocus)
             .then(
-                if (showControls || activeDrawer != null || countdown >= 0) Modifier
+                if (showControls || activeDrawer != null || showUpNextCard || showErrorDialog) Modifier
                 else Modifier.focusable(),
             )
             .onPreviewKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                val chrome = showControls || activeDrawer != null || countdown >= 0
+                val chrome = showControls || activeDrawer != null || showUpNextCard || showErrorDialog
                 if (chrome) hold += 1
                 val repeat = event.nativeKeyEvent.repeatCount
                 when (event.key) {
@@ -775,23 +955,19 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
                         true
                     }
                     Key.MediaRewind -> {
-                        seekBy(-1, repeat)
-                        showControls = true
+                        if (chrome) seekBy(-1, repeat) else triggerQuickScrub(-1, repeat)
                         true
                     }
                     Key.MediaFastForward -> {
-                        seekBy(1, repeat)
-                        showControls = true
+                        if (chrome) seekBy(1, repeat) else triggerQuickScrub(1, repeat)
                         true
                     }
                     Key.DirectionLeft -> if (chrome) false else {
-                        seekBy(-1, repeat)
-                        showControls = true
+                        triggerQuickScrub(-1, repeat)
                         true
                     }
                     Key.DirectionRight -> if (chrome) false else {
-                        seekBy(1, repeat)
-                        showControls = true
+                        triggerQuickScrub(1, repeat)
                         true
                     }
                     Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> if (chrome) false else {
@@ -799,7 +975,11 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
                         showControls = true
                         true
                     }
-                    Key.DirectionUp, Key.DirectionDown -> if (chrome) false else {
+                    Key.DirectionUp -> if (chrome) false else {
+                        showControls = true
+                        true
+                    }
+                    Key.DirectionDown -> if (chrome) false else {
                         showControls = true
                         true
                     }
@@ -858,14 +1038,22 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(Space.Sm),
             ) {
                 Spinner(diameter = 54.dp)
-                subtitleCheckHint?.let { hint ->
+                (loadingNextHint ?: subtitleCheckHint)?.let { hint ->
                     StatusPill(hint, accent = true)
                 }
             }
         }
         if (showCertificate) {
             certificate?.takeIf { it.isNotBlank() }?.let { label ->
-                RatingBadge(label, Modifier.align(Alignment.CenterStart).padding(start = Overscan.Horizontal))
+                RatingBadge(
+                    label,
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(
+                            start = Overscan.Horizontal,
+                            top = if (barsVisible) Overscan.Vertical + 76.dp else Overscan.Vertical,
+                        ),
+                )
             }
         }
         val fraction = if (duration > 0) (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
@@ -955,44 +1143,7 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
                 error?.let {
                     Text(it, color = Danger, style = LuminaType.BodySmall, maxLines = 2)
                 }
-                if (countdown >= 0) {
-                    val next: VideoRef? = request.upcoming.firstOrNull()
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(Radius.Card))
-                            .background(GlassPanel)
-                            .border(1.dp, Hairline, RoundedCornerShape(Radius.Card))
-                            .padding(horizontal = Space.Md, vertical = Space.Sm),
-                        horizontalArrangement = Arrangement.spacedBy(Space.Sm),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("UP NEXT IN ${countdown}S", color = Amber, style = LuminaType.Overline)
-                            Text(
-                                listOfNotNull(
-                                    next?.let { "S${it.season ?: "?"} E${it.episode ?: "?"}" },
-                                    next?.title,
-                                ).joinToString("  ·  ").ifBlank { "Next episode" },
-                                color = Mist,
-                                style = LuminaType.Subtitle,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        LuminaButton(
-                            "Play now",
-                            primary = true,
-                            icon = "next",
-                            modifier = Modifier.focusRequester(nextFocus),
-                            onClick = {
-                                cueSeconds = 1
-                                cue += 1
-                            },
-                        )
-                        LuminaButton("Stay", onClick = { countdown = -1 })
-                    }
-                }
+
                 Box(Modifier.fillMaxWidth()) {
                     Text(
                         position.asClock(),
@@ -1077,10 +1228,7 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
                                 "Next episode",
                                 size = 44.dp,
                                 onFocused = { if (it) controlHint = "Next episode" },
-                                onClick = {
-                                    cueSeconds = 1
-                                    cue += 1
-                                },
+                                onClick = { playNextEpisodeNow() },
                             )
                         }
                     }
@@ -1259,16 +1407,191 @@ fun PlayerScreen(repo: LuminaRepository, onExit: () -> Unit) {
                     scope.launch { repo.updateSettings { it.copy(resizeMode = next) } }
                 },
                 onPickEpisode = { index ->
-                    request = request.copy(upcoming = request.upcoming.drop(index))
-                    activeDrawer = null
-                    cueSeconds = 1
-                    cue += 1
+                    playNextEpisodeNow(request.upcoming.drop(index))
                 },
                 onExternal = {
                     activeDrawer = null
                     openExternalPlayer()
                 },
             )
+        }
+
+        // Floating non-intrusive Up Next card (appears early per user setting or at end of episode).
+        AnimatedVisibility(
+            visible = showUpNextCard,
+            enter = fadeIn(tween(Motion.Normal)),
+            exit = fadeOut(tween(Motion.Normal)),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(
+                    end = Overscan.Horizontal,
+                    bottom = if (barsVisible) 184.dp else Overscan.Vertical,
+                ),
+        ) {
+            val next: VideoRef? = request.upcoming.firstOrNull()
+            val statusText = when {
+                countdown >= 0 -> "UP NEXT IN ${countdown}S"
+                prefetchedNextOffers.isNotEmpty() -> "UP NEXT  ·  READY"
+                prefetchingNext -> "UP NEXT  ·  PREPARING STREAM…"
+                else -> "UP NEXT"
+            }
+            val cardShape = remember { RoundedCornerShape(Radius.Panel) }
+            Column(
+                Modifier
+                    .width(380.dp)
+                    .clip(cardShape)
+                    .background(GlassPanel)
+                    .border(1.dp, Amber.copy(alpha = 0.45f), cardShape)
+                    .padding(Space.Md),
+                verticalArrangement = Arrangement.spacedBy(Space.Sm),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(statusText, color = Amber, style = LuminaType.Overline)
+                    Text(
+                        listOfNotNull(
+                            next?.let { "S${it.season ?: "?"} E${it.episode ?: "?"}" },
+                            next?.title?.takeIf { it.isNotBlank() },
+                        ).joinToString("  ·  ").ifBlank { "Next episode" },
+                        color = Mist,
+                        style = LuminaType.Subtitle,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(Space.Xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LuminaButton(
+                        "Play now",
+                        primary = true,
+                        icon = "next",
+                        compact = true,
+                        modifier = Modifier.focusRequester(nextFocus),
+                        onClick = { playNextEpisodeNow() },
+                    )
+                    LuminaButton(
+                        "Stay",
+                        compact = true,
+                        onClick = {
+                            countdown = -1
+                            upNextPromptVisible = false
+                            upNextDismissed = true
+                        },
+                    )
+                }
+            }
+        }
+
+        // Distraction-free quick-scrub pill when pressing Left/Right with HUD hidden.
+        AnimatedVisibility(
+            visible = quickScrubVisible && !barsVisible && activeDrawer == null && !showErrorDialog,
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(220)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = Overscan.Vertical),
+        ) {
+            val pillShape = remember { RoundedCornerShape(Radius.Panel) }
+            Column(
+                Modifier
+                    .width(340.dp)
+                    .clip(pillShape)
+                    .background(GlassPanel)
+                    .border(1.dp, Hairline, pillShape)
+                    .padding(horizontal = Space.Md, vertical = Space.Sm),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        controlHint.ifBlank { "Seek" },
+                        color = Amber,
+                        style = LuminaType.Label,
+                        maxLines = 1,
+                    )
+                    Text(
+                        "${position.asClock()} / ${duration.asClock()}",
+                        color = Mist,
+                        style = LuminaType.Clock,
+                        maxLines = 1,
+                    )
+                }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(Color.White.copy(alpha = 0.22f)),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(fraction.coerceIn(0f, 1f))
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(Amber),
+                    )
+                }
+            }
+        }
+
+        // Centered D-pad Error Recovery overlay when playback fails.
+        if (showErrorDialog) {
+            val panelShape = remember { RoundedCornerShape(Radius.Panel) }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.65f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    Modifier
+                        .width(460.dp)
+                        .clip(panelShape)
+                        .background(GlassPanel)
+                        .border(1.dp, Hairline, panelShape)
+                        .padding(Space.Lg),
+                    verticalArrangement = Arrangement.spacedBy(Space.Md),
+                ) {
+                    Text("Playback error", color = Mist, style = LuminaType.Title)
+                    Text(
+                        error.orEmpty(),
+                        color = MistDim,
+                        style = LuminaType.BodySmall,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Space.Sm),
+                    ) {
+                        LuminaButton(
+                            "Retry",
+                            primary = true,
+                            modifier = Modifier.focusRequester(errorRetryFocus),
+                            onClick = {
+                                ioRetryCount = 0
+                                error = null
+                                play(request.copy(resumeMs = lastKnownPosRef.get().coerceAtLeast(request.resumeMs)))
+                            },
+                        )
+                        LuminaButton(
+                            "Switch Source",
+                            onClick = {
+                                error = null
+                                activeDrawer = DrawerTab.Sources
+                            },
+                        )
+                        LuminaButton(
+                            "Back",
+                            onClick = onExit,
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -1277,8 +1600,13 @@ private const val ControlsHideMs = 5_000L
 
 /** Shared HTTP/2 pooled OkHttp client for faster TLS handshake & redirect resolution on streams. */
 private val StreamHttpClient: OkHttpClient by lazy {
+    val dispatcher = Dispatcher().apply {
+        maxRequests = 16
+        maxRequestsPerHost = 8
+    }
     OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+        .dispatcher(dispatcher)
+        .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -1853,7 +2181,7 @@ private fun DrawerDropdown(
             modifier
                 .focusRequester(headerFocus)
                 .fillMaxWidth()
-                .height(40.dp)
+                .height(44.dp)
                 .clip(shape)
                 .background(headerBg)
                 .border(1.dp, if (expanded && !headerFocused) Amber.copy(alpha = 0.55f) else Hairline, shape)
@@ -1865,7 +2193,7 @@ private fun DrawerDropdown(
             Text(
                 label,
                 color = labelInk,
-                style = LuminaType.Caption,
+                style = LuminaType.BodySmall,
                 maxLines = 1,
                 softWrap = false,
             )
@@ -1873,7 +2201,7 @@ private fun DrawerDropdown(
             Text(
                 value,
                 color = valueInk,
-                style = LuminaType.Caption.copy(fontWeight = FontWeight.SemiBold),
+                style = LuminaType.BodySmall.copy(fontWeight = FontWeight.SemiBold),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -1881,7 +2209,7 @@ private fun DrawerDropdown(
             Text(
                 if (expanded) "▴" else "▾",
                 color = valueInk,
-                style = LuminaType.Caption,
+                style = LuminaType.BodySmall,
                 maxLines = 1,
                 softWrap = false,
             )
@@ -1950,7 +2278,7 @@ private fun DropdownOptionRow(
     Row(
         modifier
             .fillMaxWidth()
-            .height(34.dp)
+            .height(40.dp)
             .clip(shape)
             .background(container)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
@@ -1961,12 +2289,12 @@ private fun DropdownOptionRow(
         Text(
             label,
             color = ink,
-            style = LuminaType.Caption.copy(fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Normal),
+            style = LuminaType.BodySmall.copy(fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Normal),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        if (selected) TransportGlyph("check", ink, 15.dp)
+        if (selected) TransportGlyph("check", ink, 16.dp)
     }
 }
 
@@ -2266,4 +2594,64 @@ private class AudioGain(private val player: ExoPlayer) {
         sessionId = session
         return enhancer
     }
+}
+
+private suspend fun resolveNextEpisodeOffers(
+    repo: LuminaRepository,
+    type: String,
+    metaId: String,
+    currentVideoId: String,
+    next: VideoRef,
+    device: app.lumina.tv.data.DevicePlaybackProfile,
+    preferredSubLang: String,
+    cleanSdh: Boolean,
+): Pair<String, List<StreamOffer>> {
+    val candidates = buildList {
+        if (next.videoId.isNotBlank()) add(next.videoId)
+        val s = next.season
+        val e = next.episode
+        if (s != null && e != null) {
+            if (metaId.isNotBlank()) add("$metaId:$s:$e")
+            val prefix = currentVideoId.substringBefore(":")
+            if (prefix.isNotBlank() && prefix != currentVideoId) add("$prefix:$s:$e")
+        }
+    }.distinct()
+
+    for (candidateId in candidates) {
+        var best = emptyList<StreamOffer>()
+        withTimeoutOrNull(18_000L) {
+            coroutineScope {
+                var collectJob: Job? = null
+                var settleJob: Job? = null
+                collectJob = launch {
+                    runCatching {
+                        repo.streamsFlow(type, candidateId).collect { batch ->
+                            val playable = batch
+                                .filter { it.source.directUrl != null }
+                                .sortedWith(
+                                    compareByDescending<StreamOffer> {
+                                        streamDeviceScore(it.source, device, preferredSubLang, cleanSdh)
+                                    }
+                                        .thenByDescending { streamResolutionRank(it.source) }
+                                        .thenByDescending { streamEstimatedBytes(it.source) },
+                                )
+                            if (playable.isNotEmpty()) {
+                                best = playable
+                                if (settleJob == null) {
+                                    settleJob = this@coroutineScope.launch {
+                                        delay(1_200L)
+                                        collectJob?.cancel()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    settleJob?.cancel()
+                }
+                collectJob.join()
+            }
+        }
+        if (best.isNotEmpty()) return candidateId to best
+    }
+    return next.videoId to emptyList()
 }

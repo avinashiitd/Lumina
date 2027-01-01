@@ -1,10 +1,20 @@
-# Lumina TV (`lumina-v2`)
+# Lumina — Android TV & Mobile
 
-**Current version:** `v2.6.1` (`versionCode = 22`)
+- **Lumina TV (`app.lumina.tv`)**: `v2.8.4` (`versionCode = 30`) — 10-foot Android TV edition (this repository)
+- **Lumina Mobile (`app.lumina.mobile`)**: `v1.3.5` (`versionCode = 9`) — Touch-first Android smartphone edition (APK included in GitHub Releases)
 
-Native Android TV shelf and media player for Stremio-compatible add-ons, built with Kotlin, Jetpack Compose for TV, Media3 ExoPlayer (`1.11.1`), OkHttp (`4.12.0`), Coil (`2.7.0`), and ZXing (`3.5.3`).
+Native Android TV and Android Mobile media player for Stremio-compatible add-ons, built with Kotlin, Jetpack Compose, Media3 ExoPlayer (`1.11.1`), OkHttp (`4.12.0`), Coil (`2.7.0`), and ZXing (`3.5.3`).
 
-Lumina is a remote-first, bring-your-own-source TV app with local profiles, saved watch progress, hardware-aware stream ranking, and power-loss-resilient local storage. It does not include a torrent client—sources that only expose a torrent infoHash are shown as unavailable, and peer-to-peer add-ons require confirmation before install.
+Lumina is a bring-your-own-source client with local profiles, saved watch progress, hardware-aware stream ranking, dynamic sports/live add-on discovery, and power-loss-resilient local storage. It does not include a torrent client—sources that only expose a torrent infoHash are shown as unavailable, and peer-to-peer add-ons require confirmation before install.
+
+## Downloads
+
+Grab the latest signed APKs from the **Releases** section of this repository:
+
+| Edition | Package ID | Latest Version | APK |
+| --- | --- | --- | --- |
+| **Lumina TV** (Android TV / Google TV) | `app.lumina.tv` | `v2.8.4` (`versionCode 30`) | `LuminaTV-v2.8.4.apk` |
+| **Lumina Mobile** (Android Phones & Tablets) | `app.lumina.mobile` | `v1.3.5` (`versionCode 9`) | `LuminaMobile-v1.3.5.apk` |
 
 ## Screenshots
 
@@ -26,6 +36,7 @@ Lumina is a remote-first, bring-your-own-source TV app with local profiles, save
 
 ### Design & TV Navigation
 - **Obsidian Glass & Cinema Gold UI**: High-contrast 10-foot TV typography, focused glass cards, and a collapsible left navigation rail (`Home`, `Discover`, `Search`, `Library`, `Add-ons`, `Settings`, `Profile`).
+- **Dynamic Sports & Live Discover**: Automatically detects installed sports and live TV add-ons (live events, F1, cricket, football, UFC, NBA, NFL, PPV, and `Sports` genres inside Live TV add-ons) to surface a dedicated **Sports** tab alongside Movies and Series, complete with **Feed** and **Sport** filter pickers.
 - **5 OTT Card View Styles**: Switchable in **Settings → Appearance → Card view** (`Small Poster`, `Poster`, `Large Poster`, `Long Poster`, `Landscape 16:9`) across Home, Discover, Library, and Search.
 - **Compact 2-Pane Settings**: Organized into `Appearance`, `Playback`, `Audio`, `Subtitles`, and `Library & About` with compact `32.dp` option pills.
 - **Search Filters**: Filter search results live by **All**, **Movies**, or **TV Shows** with match counts alongside quick Paste and Clear actions.
@@ -57,12 +68,23 @@ Lumina is a remote-first, bring-your-own-source TV app with local profiles, save
 - Tuned Coil image pipeline (25% RAM cache, 120 MB disk cache, `RGB_565`, downsampling), cached parsed `InstalledAddon` manifests, OkHttp connection pooling + 16 MB cache, and pre-compiled `StreamFacts` regexes.
 - R8 minification and resource shrinking enabled (release APK reduced from ~10.9 MB to ~3.3 MB), plus Gradle configuration and build caching in `gradle.properties`.
 
+### Lumina Mobile (`app.lumina.mobile`)
+- **Touch-First Material 3 UI**: Compact hero cards, 5-tile Details action bar (`Watchlist`, `Watched`, `Download`, `Like`, `Hide`), pull-to-refresh on Home and Discover, and auto-focused Search with inline clear.
+- **Offline Downloads & Offline-First Resume**: Download movies, episodes, or streams directly from Details or Sources with `38dp` circular download buttons; Continue Watching plays completed local downloads before falling back to remote streams.
+- **Landscape Touch Player**: Auto sensor-landscape immersive playback, double-tap `-10s`/`+10s` seek, enlarged `46dp` seek bar, and full parity with TV's Audio/Subtitle sync, Aspect Scaling, and live **Sources** switcher.
+- **Dynamic Sports & Live Discover**: Same automatic **Sports** tab, **Feed** switcher, and **Sport** filter picker as Lumina TV.
+
 ---
 
-## Version History
+## Version History — Lumina TV
+
+See [CHANGELOG.md](CHANGELOG.md) for full release notes.
 
 | Version | `versionCode` | Highlights |
 | --- | --- | --- |
+| `v2.8.4` | 30 | **Dynamic Sports & Live Discover**: Discover now detects installed sports and live TV add-ons automatically, adding a dedicated **Sports** tab (plus **Live TV** / **Channels** / custom types when installed), a **Feed** catalog switcher when multiple sports feeds exist, a **Sport** filter picker (handling genre-required and genre-free sports catalogs), live refresh on add-on changes, and backdrop artwork fallback for sports cards. |
+| `v2.8.3` | 29 | P1 UI/UX proportions & ergonomics pass: tightened Home hero (`178dp → 160dp`), Details hero (`312dp → 276dp`), Continue Watching card width (`296dp → 264dp`), focus scale (`1.07× → 1.05×`), and cast chips (`104dp → 92dp`); added **Mark watched** to Continue Watching quick-actions and long-press/Menu watchlist action dialog in Library; added scrollable Details action row with dedicated **Sources** button when Autoplay is enabled; upgraded Player **Up Next** buttons and drawer dropdown row heights (`40dp → 44dp` header, `34dp → 40dp` options). |
+| `v2.6.2–2.8.2` | 23–28 | Earlier TV UI, playback, library, age-rating, and stability refinements leading up to `v2.8.2`. |
 | `v2.6.1` | 22 | Fixed Screen Aspect with real video surface scaling (`Fit / Fill / Zoom 1.15× / Cinema 1.33×`), added customizable Subtitle vertical position (default 5% above bottom) in Settings & Player Options, removed manual Skip Intro button. |
 | `v2.6.0` | 21 | Fixed Movie Autoplay timeout, strict non-forced subtitle enforcement + automatic fallback stream switching when default subtitle is missing, redesigned Player Options Drawer with compact TV dropdowns, added Autoplay loading spinner overlay on Details, removed Save to a list, added All/Movies/TV Shows filter to Search, compacted Settings buttons & added Skip Intro duration setting. |
 | `v2.5.3` | 20 | Demote foreign-language-only releases & wrong-language inline subtitles in Autoplay and in-player Sources. |
@@ -74,6 +96,15 @@ Lumina is a remote-first, bring-your-own-source TV app with local profiles, save
 | `v2.1.0–2.3.2` | 10–14 | Progressive `streamsFlow`, fast startup + RAM back-buffer, 60fps scrub, live Stream Info, Skip intro (+85s), Subtitle Sync, non-forced subtitle auto-pick, Details scroll-back fix, Trailers removed. |
 | `v2.0.0` | 9 | Obsidian Glass & Cinema Gold redesign, 2-pane Settings, single-row Player HUD + Glass Options Drawer. |
 | `v1.1.0–1.3.0` | 2–8 | D-pad performance overhaul, Coil/OkHttp/manifest caching, auto-seeded `Admin` profile, 5 OTT Card view styles, R8 shrinking. |
+
+## Version History — Lumina Mobile
+
+| Version | `versionCode` | Highlights |
+| --- | --- | --- |
+| `v1.3.5` | 9 | **Dynamic Sports & Live Discover**: Automatic **Sports** tab (plus **Live TV** / **Channels** / custom types), **Feed** catalog switcher, **Sport** filter picker, live refresh on add-on changes, and backdrop artwork fallback. |
+| `v1.3.4` | 8 | P1 mobile proportions & touch ergonomics pass: compacted Home hero (`340dp → 232dp`) and Details backdrop (`276dp → 228dp`), 5-tile Details action bar, `38dp` circular download buttons, pull-to-refresh on Home & Discover, Search auto-focus + inline clear, offline-first Continue Watching, taller Player seek bar (`46dp`) & drawer dropdown rows. |
+| `v1.0.1–1.3.3` | 2–7 | Offline downloads, mobile UI refinements, and parity updates through `v1.3.3`. |
+| `v1.0.0` | 1 | Initial touch-first Android smartphone release with full parity to Lumina TV. |
 
 ---
 

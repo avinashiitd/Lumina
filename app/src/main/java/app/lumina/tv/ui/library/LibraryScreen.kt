@@ -32,11 +32,13 @@ import app.lumina.tv.data.ProgressEntry
 import app.lumina.tv.data.Title
 import app.lumina.tv.data.WatchItem
 import app.lumina.tv.ui.RegisterContentEntry
+import app.lumina.tv.ui.components.ContinueActionDialog
 import app.lumina.tv.ui.components.EmptyState
 import app.lumina.tv.ui.components.LuminaButton
 import app.lumina.tv.ui.components.CardStyleSpec
 import app.lumina.tv.ui.components.PosterCard
 import app.lumina.tv.ui.components.SectionTitle
+import app.lumina.tv.ui.components.WatchlistActionDialog
 import app.lumina.tv.ui.components.WideCard
 import app.lumina.tv.ui.components.cardStyleFor
 import app.lumina.tv.ui.requestFocusWhenReady
@@ -69,6 +71,8 @@ fun LibraryScreen(
     val history = remember(state) { state.progress().filterNot { it.watched }.sortedByDescending { it.updatedAt }.distinctBy { it.metaId } }
     val watched = remember(state) { state.progress().filter { it.watched }.sortedByDescending { it.updatedAt }.distinctBy { it.metaId } }
     var action by remember { mutableStateOf<LibraryAction?>(null) }
+    var menuEntry by remember { mutableStateOf<ProgressEntry?>(null) }
+    var watchlistMenu by remember { mutableStateOf<Pair<String, Title>?>(null) }
     val liveAction = when (val current = action) {
         is LibraryAction.MarkWatched -> current.takeIf {
             watching.any { it.metaId == current.entry.metaId && it.videoId == current.entry.videoId }
@@ -187,6 +191,7 @@ fun LibraryScreen(
                                 progress = entry.resumeFraction,
                                 width = 256.dp,
                                 onClick = { onOpenProgress(entry) },
+                                onLongClick = { menuEntry = entry },
                                 modifier = Modifier
                                     .focusRequester(requesterFor(key))
                                     .onFocusChanged { focus ->
@@ -214,6 +219,7 @@ fun LibraryScreen(
                         lastFocus = "$name|$index"
                         action = LibraryAction.Remove(name, title)
                     },
+                    onLongClickCard = { title -> watchlistMenu = name to title },
                 )
             }
         }
@@ -248,6 +254,47 @@ fun LibraryScreen(
             }
         }
     }
+    menuEntry?.let { entry ->
+        ContinueActionDialog(
+            entry = entry,
+            onDetails = { onOpenTitle(entry.type, entry.metaId) },
+            onMarkWatched = {
+                scope.launch {
+                    repo.markWatched(
+                        Title(
+                            id = entry.metaId,
+                            type = entry.type,
+                            name = entry.name,
+                            poster = entry.poster,
+                            background = entry.background,
+                        ),
+                    )
+                    refocus()
+                }
+            },
+            onRemove = {
+                scope.launch {
+                    repo.removeFromContinueWatching(entry.metaId, entry.type)
+                    refocus()
+                }
+            },
+            onDismiss = { menuEntry = null },
+        )
+    }
+    watchlistMenu?.let { (listName, title) ->
+        WatchlistActionDialog(
+            name = title.name,
+            listName = listName,
+            onDetails = { onOpenTitle(title.type, title.id) },
+            onRemove = {
+                scope.launch {
+                    repo.toggleWatch(title, listName)
+                    refocus()
+                }
+            },
+            onDismiss = { watchlistMenu = null },
+        )
+    }
 }
 
 private val ShelfPadding = PaddingValues(
@@ -274,6 +321,7 @@ private fun PosterShelf(
     keyPrefix: String,
     requesterFor: (String) -> FocusRequester,
     onFocusCard: (Int, Title) -> Unit,
+    onLongClickCard: ((Title) -> Unit)? = null,
 ) {
     if (titles.isEmpty()) return
     Shelf(title) {
@@ -292,6 +340,7 @@ private fun PosterShelf(
                     decodeWidth = cardStyle.decodeWidth,
                     decodeHeight = cardStyle.decodeHeight,
                     onClick = { onOpen(item.type, item.id) },
+                    onLongClick = onLongClickCard?.let { handler -> { handler(item) } },
                     modifier = Modifier
                         .focusRequester(requesterFor("$keyPrefix|$index"))
                         .onFocusChanged { state -> if (state.isFocused) onFocusCard(index, item) },
@@ -303,11 +352,13 @@ private fun PosterShelf(
 
 private fun continueLabel(entry: ProgressEntry): String {
     val episode = if (entry.season != null && entry.episode != null) "S${entry.season} E${entry.episode}" else entry.videoTitle
-    val left = if (entry.durationMs > entry.positionMs) {
-        val minutes = ((entry.durationMs - entry.positionMs) / 60000).coerceAtLeast(1)
-        if (minutes >= 60) "${minutes / 60}h ${minutes % 60}m left" else "${minutes}m left"
-    } else {
-        null
+    val left = when {
+        entry.upNext -> "Up next"
+        entry.durationMs > entry.positionMs -> {
+            val minutes = ((entry.durationMs - entry.positionMs) / 60000).coerceAtLeast(1)
+            if (minutes >= 60) "${minutes / 60}h ${minutes % 60}m left" else "${minutes}m left"
+        }
+        else -> null
     }
     return listOfNotNull(episode, left).joinToString("   ·   ").ifBlank { "Resume" }
 }

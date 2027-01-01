@@ -11,8 +11,8 @@ android {
         applicationId = "app.lumina.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 22
-        versionName = "2.6.1"
+        versionCode = 30
+        versionName = "2.8.4"
     }
 
     buildTypes {

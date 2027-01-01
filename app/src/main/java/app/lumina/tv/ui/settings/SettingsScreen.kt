@@ -100,6 +100,9 @@ fun SettingsScreen(repo: LuminaRepository, state: AppState) {
     val settings = state.settings()
     val profileName = state.profile()?.name ?: "Admin"
     val context = LocalContext.current
+    val appVersion = remember(context) {
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "2.8.0"
+    }
     val deviceSummary = remember { DeviceProfileProbe.inspect(context).summary() }
     val scope = rememberCoroutineScope()
     fun edit(block: (Settings) -> Settings) {
@@ -137,7 +140,7 @@ fun SettingsScreen(repo: LuminaRepository, state: AppState) {
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
-                    "Lumina TV  ·  v2.6.1",
+                    "Lumina TV  ·  v$appVersion",
                     color = MistDim,
                     style = LuminaType.Caption,
                     modifier = Modifier.padding(start = Space.Sm, bottom = Space.Xxs),
@@ -209,14 +212,74 @@ fun SettingsScreen(repo: LuminaRepository, state: AppState) {
                         }
                         SettingCard(
                             title = "Autoplay next episode",
-                            description = "Queue the next episode automatically when the current one finishes.",
+                            description = "Show the Up Next popup early and queue the next episode automatically when the current one finishes.",
                         ) {
                             LuminaChip("On", settings.autoplayNext, { edit { it.copy(autoplayNext = true) } }, small = true)
                             LuminaChip("Off", !settings.autoplayNext, { edit { it.copy(autoplayNext = false) } }, small = true)
                         }
+                        val isPercentMode = settings.nextEpisodeTriggerMode == "percent"
                         SettingCard(
-                            title = "Next-episode countdown",
-                            description = "Seconds to wait before starting the next episode.",
+                            title = "Next-episode popup trigger",
+                            description = "Choose whether the Up Next card appears by time remaining (up to 5 min) or percentage of the episode watched.",
+                        ) {
+                            LuminaChip(
+                                "Time left",
+                                !isPercentMode,
+                                {
+                                    edit {
+                                        it.copy(
+                                            nextEpisodeTriggerMode = "time",
+                                            nextEpisodeTriggerValue = if (it.nextEpisodeTriggerMode == "time") it.nextEpisodeTriggerValue else 120,
+                                        )
+                                    }
+                                },
+                                small = true,
+                            )
+                            LuminaChip(
+                                "% played",
+                                isPercentMode,
+                                {
+                                    edit {
+                                        it.copy(
+                                            nextEpisodeTriggerMode = "percent",
+                                            nextEpisodeTriggerValue = if (it.nextEpisodeTriggerMode == "percent") it.nextEpisodeTriggerValue else 90,
+                                        )
+                                    }
+                                },
+                                small = true,
+                            )
+                        }
+                        SettingCard(
+                            title = if (isPercentMode) "Show Up Next at % played" else "Show Up Next before end",
+                            description = if (isPercentMode) {
+                                "Display the Next Episode card and pre-fetch streams once this much of the episode has played."
+                            } else {
+                                "Display the Next Episode card and pre-fetch streams when this much time remains."
+                            },
+                        ) {
+                            if (isPercentMode) {
+                                listOf(80, 85, 90, 92, 95).forEach { pct ->
+                                    LuminaChip(
+                                        "$pct%",
+                                        settings.nextEpisodeTriggerValue == pct,
+                                        { edit { it.copy(nextEpisodeTriggerMode = "percent", nextEpisodeTriggerValue = pct) } },
+                                        small = true,
+                                    )
+                                }
+                            } else {
+                                listOf(30 to "30s", 60 to "1m", 120 to "2m", 180 to "3m", 240 to "4m", 300 to "5m").forEach { (sec, label) ->
+                                    LuminaChip(
+                                        label,
+                                        settings.nextEpisodeTriggerValue == sec,
+                                        { edit { it.copy(nextEpisodeTriggerMode = "time", nextEpisodeTriggerValue = sec) } },
+                                        small = true,
+                                    )
+                                }
+                            }
+                        }
+                        SettingCard(
+                            title = "End-of-episode countdown",
+                            description = "Seconds to wait after the episode finishes before starting the next one automatically.",
                         ) {
                             listOf(5, 8, 15, 30).forEach { seconds ->
                                 LuminaChip("${seconds}s", settings.bingeSeconds == seconds, { edit { it.copy(bingeSeconds = seconds) } }, small = true)
@@ -336,7 +399,7 @@ fun SettingsScreen(repo: LuminaRepository, state: AppState) {
                         }
                         SettingCard(
                             title = "About Lumina TV",
-                            description = "Version 2.6.1  ·  All profiles, add-ons, and watch history are stored locally with power-loss protection.",
+                            description = "Version $appVersion  ·  All profiles, add-ons, and watch history are stored locally with power-loss protection.",
                         ) {}
                     }
                 }

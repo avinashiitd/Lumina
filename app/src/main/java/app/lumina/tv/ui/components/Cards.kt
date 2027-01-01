@@ -1,10 +1,13 @@
 package app.lumina.tv.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
@@ -17,13 +20,24 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -34,9 +48,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isSpecified
+import androidx.compose.ui.window.Dialog
 import androidx.tv.material3.Text
+import app.lumina.tv.data.ProgressEntry
+import app.lumina.tv.ui.requestFocusWhenReady
 import app.lumina.tv.ui.theme.Amber
 import app.lumina.tv.ui.theme.CardBorder
+import app.lumina.tv.ui.theme.Hairline
 import app.lumina.tv.ui.theme.InkCard
 import app.lumina.tv.ui.theme.InkRaised
 import app.lumina.tv.ui.theme.LuminaType
@@ -46,6 +64,7 @@ import app.lumina.tv.ui.theme.Radius
 import app.lumina.tv.ui.theme.Space
 import app.lumina.tv.ui.theme.luminaFocus
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
 import coil.size.Precision
 
@@ -127,6 +146,7 @@ private fun Modifier.cardWidth(width: Dp): Modifier =
     if (width.isSpecified) this.width(width) else this.fillMaxWidth()
 
 /** Card with its name and a caption underneath. Used in grids and library shelves. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PosterCard(
     name: String,
@@ -138,6 +158,7 @@ fun PosterCard(
     ratio: Float = PosterRatio,
     decodeWidth: Int = 320,
     decodeHeight: Int = 480,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -145,7 +166,28 @@ fun PosterCard(
         modifier
             .cardWidth(width)
             .semantics { contentDescription = listOfNotNull(name, caption).joinToString(", ") }
-            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick),
+            .then(
+                if (onLongClick != null) {
+                    Modifier
+                        .onKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown && event.key == Key.Menu) {
+                                onLongClick()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .combinedClickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = onClick,
+                            onLongClick = onLongClick,
+                        )
+                } else {
+                    Modifier.clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+                },
+            ),
     ) {
         Box(
             Modifier
@@ -186,6 +228,7 @@ fun PosterCard(
 }
 
 /** Landscape card with the title underneath and an optional resume bar. Used by the library. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun WideCard(
     title: String,
@@ -195,6 +238,7 @@ fun WideCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     width: Dp = 256.dp,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -202,7 +246,28 @@ fun WideCard(
         modifier
             .cardWidth(width)
             .semantics { contentDescription = listOfNotNull(title, subtitle).joinToString(", ") }
-            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick),
+            .then(
+                if (onLongClick != null) {
+                    Modifier
+                        .onKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown && event.key == Key.Menu) {
+                                onLongClick()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .combinedClickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = onClick,
+                            onLongClick = onLongClick,
+                        )
+                } else {
+                    Modifier.clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+                },
+            ),
     ) {
         Box(
             Modifier
@@ -258,7 +323,7 @@ fun PosterTile(
     decodeHeight: Int = 480,
     showTitleOverlay: Boolean = false,
 ) {
-    CardFrame(onClick, modifier.cardWidth(width).aspectRatio(ratio).semantics { contentDescription = name }) {
+    CardFrame(onClick, modifier.cardWidth(width).aspectRatio(ratio).semantics { contentDescription = name }) { _ ->
         PosterImage(
             url = poster,
             label = name,
@@ -304,12 +369,14 @@ fun ContinueCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     width: Dp = Dp.Unspecified,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val description = listOfNotNull(title, episode, timeLeft).joinToString(", ")
     CardFrame(
         onClick,
         modifier.cardWidth(width).aspectRatio(LandscapeRatio).semantics { contentDescription = description },
-    ) {
+        onLongClick = onLongClick,
+    ) { focused ->
         PosterImage(
             url = image,
             label = title,
@@ -329,6 +396,20 @@ fun ContinueCard(
                     ),
                 ),
         )
+        if (focused && onLongClick != null) {
+            Text(
+                "Hold OK",
+                color = Mist,
+                style = LuminaType.Caption,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(Space.Xs)
+                    .background(Color.Black.copy(alpha = 0.76f), BadgeShape)
+                    .padding(horizontal = Space.Xs, vertical = 3.dp),
+            )
+        }
         if (!timeLeft.isNullOrBlank()) {
             Text(
                 timeLeft,
@@ -372,11 +453,13 @@ fun ContinueCard(
 }
 
 /** Shared frame for artwork-only cards: focus ring, scale, rounded clip and a click target. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CardFrame(
     onClick: () -> Unit,
     modifier: Modifier,
-    content: @Composable BoxScope.() -> Unit,
+    onLongClick: (() -> Unit)? = null,
+    content: @Composable BoxScope.(focused: Boolean) -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -385,9 +468,208 @@ private fun CardFrame(
             .luminaFocus(focused, Radius.Card)
             .clip(CardShape)
             .then(if (!focused) Modifier.border(1.dp, CardBorder, CardShape) else Modifier)
-            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick),
-        content = content,
-    )
+            .then(
+                if (onLongClick != null) {
+                    Modifier
+                        .onKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown && event.key == Key.Menu) {
+                                onLongClick()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .combinedClickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = onClick,
+                            onLongClick = onLongClick,
+                        )
+                } else {
+                    Modifier.clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+                },
+            ),
+    ) {
+        content(focused)
+    }
+}
+
+/** TV-remote-friendly action dialog shown when holding OK/Select (or pressing Menu) on a Continue Watching card. */
+@Composable
+fun ContinueActionDialog(
+    entry: ProgressEntry,
+    onDetails: () -> Unit,
+    onRemove: () -> Unit,
+    onDismiss: () -> Unit,
+    onMarkWatched: (() -> Unit)? = null,
+) {
+    val firstFocus = remember { FocusRequester() }
+    // Ignore trailing key-repeat / key-up from the OK hold that opened this dialog.
+    var armed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { firstFocus.requestFocusWhenReady(attempts = 8) }
+    val subtitle = when {
+        entry.season != null && entry.episode != null ->
+            listOfNotNull("S${entry.season} E${entry.episode}", entry.videoTitle).joinToString(" · ")
+        !entry.videoTitle.isNullOrBlank() -> entry.videoTitle
+        else -> null
+    }
+    val detailsLabel = if (entry.type == "series") "Go to show details" else "Go to movie details"
+    Dialog(onDismissRequest = onDismiss) {
+        val shape = remember { RoundedCornerShape(Radius.Panel) }
+        Column(
+            Modifier
+                .width(420.dp)
+                .clip(shape)
+                .background(InkRaised)
+                .border(1.dp, Hairline, shape)
+                .onPreviewKeyEvent { event ->
+                    val isSelect = event.key == Key.DirectionCenter || event.key == Key.Enter || event.key == Key.NumPadEnter
+                    if (!isSelect) return@onPreviewKeyEvent false
+                    when (event.type) {
+                        KeyEventType.KeyDown -> {
+                            if (event.nativeKeyEvent.repeatCount > 0) {
+                                true
+                            } else {
+                                armed = true
+                                false
+                            }
+                        }
+                        KeyEventType.KeyUp -> !armed
+                        else -> false
+                    }
+                }
+                .padding(Space.Lg),
+            verticalArrangement = Arrangement.spacedBy(Space.Sm),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    entry.name,
+                    color = Mist,
+                    style = LuminaType.Title,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        subtitle,
+                        color = Amber,
+                        style = LuminaType.BodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            LuminaButton(
+                detailsLabel,
+                primary = true,
+                onClick = {
+                    onDismiss()
+                    onDetails()
+                },
+                modifier = Modifier.fillMaxWidth().focusRequester(firstFocus),
+            )
+            if (onMarkWatched != null) {
+                LuminaButton(
+                    "Mark watched",
+                    icon = "check",
+                    onClick = {
+                        onDismiss()
+                        onMarkWatched()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            LuminaButton(
+                "Remove from Continue Watching",
+                danger = true,
+                onClick = {
+                    onDismiss()
+                    onRemove()
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            LuminaButton(
+                "Cancel",
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+/** TV-remote-friendly action dialog shown when holding OK/Select (or pressing Menu) on a Watchlist card. */
+@Composable
+fun WatchlistActionDialog(
+    name: String,
+    listName: String,
+    onDetails: () -> Unit,
+    onRemove: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val firstFocus = remember { FocusRequester() }
+    var armed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { firstFocus.requestFocusWhenReady(attempts = 8) }
+    Dialog(onDismissRequest = onDismiss) {
+        val shape = remember { RoundedCornerShape(Radius.Panel) }
+        Column(
+            Modifier
+                .width(420.dp)
+                .clip(shape)
+                .background(InkRaised)
+                .border(1.dp, Hairline, shape)
+                .onPreviewKeyEvent { event ->
+                    val isSelect = event.key == Key.DirectionCenter || event.key == Key.Enter || event.key == Key.NumPadEnter
+                    if (!isSelect) return@onPreviewKeyEvent false
+                    when (event.type) {
+                        KeyEventType.KeyDown -> {
+                            if (event.nativeKeyEvent.repeatCount > 0) {
+                                true
+                            } else {
+                                armed = true
+                                false
+                            }
+                        }
+                        KeyEventType.KeyUp -> !armed
+                        else -> false
+                    }
+                }
+                .padding(Space.Lg),
+            verticalArrangement = Arrangement.spacedBy(Space.Sm),
+        ) {
+            Text(
+                name,
+                color = Mist,
+                style = LuminaType.Title,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            LuminaButton(
+                "Open details",
+                primary = true,
+                onClick = {
+                    onDismiss()
+                    onDetails()
+                },
+                modifier = Modifier.fillMaxWidth().focusRequester(firstFocus),
+            )
+            LuminaButton(
+                "Remove from $listName",
+                icon = "remove",
+                danger = true,
+                onClick = {
+                    onDismiss()
+                    onRemove()
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            LuminaButton(
+                "Cancel",
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
 }
 
 /** Thin resume bar pinned to the bottom edge of artwork. */
@@ -423,18 +705,24 @@ fun PosterImage(
     decodeHeight: Int = 480,
 ) {
     val shape = remember(radius) { RoundedCornerShape(radius) }
+    val hasUrl = !url.isNullOrBlank()
+    var imageState by remember(url) { mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty) }
     Box(
         modifier
             .then(if (radius > 0.dp) Modifier.clip(shape) else Modifier)
             .background(Brush.verticalGradient(listOf(InkCard, InkRaised))),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            label.trim().take(1).uppercase(),
-            color = Amber.copy(alpha = 0.65f),
-            style = LuminaType.Headline,
-        )
-        if (!url.isNullOrBlank()) {
+        if (!hasUrl || imageState is AsyncImagePainter.State.Error) {
+            Text(
+                label.trim().take(1).uppercase(),
+                color = Amber.copy(alpha = 0.65f),
+                style = LuminaType.Headline,
+            )
+        } else if (imageState !is AsyncImagePainter.State.Success) {
+            Box(Modifier.fillMaxSize().background(rememberShimmerBrush()))
+        }
+        if (hasUrl) {
             val context = LocalContext.current
             val request = remember(url, decodeWidth, decodeHeight) {
                 ImageRequest.Builder(context)
@@ -448,6 +736,7 @@ fun PosterImage(
                 model = request,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                onState = { imageState = it },
                 modifier = Modifier.fillMaxSize(),
             )
         }

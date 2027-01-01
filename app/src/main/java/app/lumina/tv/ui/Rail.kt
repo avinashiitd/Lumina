@@ -94,10 +94,10 @@ fun Rail(
     val items = remember(profile) {
         listOf(
             Route.Home to ("home" to "Home"),
+            Route.Search to ("search" to "Search"),
             Route.Discover to ("discover" to "Discover"),
             Route.Library to ("library" to "Library"),
             Route.Addons to ("addons" to "Add-ons"),
-            Route.Search to ("search" to "Search"),
             Route.Settings to ("settings" to "Settings"),
             Route.Profiles to ("profile" to profile.ifBlank { "Profiles" }),
         )

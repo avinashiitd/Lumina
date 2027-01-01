@@ -30,10 +30,10 @@ object LuminaType {
     val Label = TextStyle(fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.15.sp)
 
     /** Meta chips, badges, captions under cards. */
-    val Caption = TextStyle(fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium)
+    val Caption = TextStyle(fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium)
 
     /** Uppercase tracked kickers for cinema sections and player status. */
-    val Overline = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+    val Overline = TextStyle(fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
 
     /** Tabular-friendly timestamps for media playback. */
     val Clock = TextStyle(fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum")

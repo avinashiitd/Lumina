@@ -28,8 +28,9 @@ data class Settings(
     val tunneledPlayback: Boolean = false,
     val audioOffsetMs: Int = 0,
     val autoSwitchForSubtitles: Boolean = true,
-    val skipIntroSeconds: Int = 85,
     val subtitleBottomPercent: Int = 5,
+    val nextEpisodeTriggerMode: String = "time",
+    val nextEpisodeTriggerValue: Int = 120,
 )
 
 data class Profile(
@@ -75,12 +76,13 @@ data class ProgressEntry(
     val updatedAt: Long,
     val lastUrl: String? = null,
     val watched: Boolean = false,
+    val upNext: Boolean = false,
 ) {
     val resumeFraction: Float
         get() = if (durationMs <= 0L) 0f else (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
 
     val stillWatching: Boolean
-        get() = !watched && positionMs > 15_000L && (durationMs <= 0L || positionMs < durationMs * 0.9)
+        get() = !watched && (upNext || (positionMs > 15_000L && (durationMs <= 0L || positionMs < durationMs * 0.9)))
 }
 
 data class WatchItem(
@@ -100,6 +102,8 @@ data class AppState(
     val addonsByProfile: Map<String, List<InstalledAddon>> = emptyMap(),
     val progressByProfile: Map<String, List<ProgressEntry>> = emptyMap(),
     val watchlistByProfile: Map<String, List<WatchItem>> = emptyMap(),
+    val likedByProfile: Map<String, Set<String>> = emptyMap(),
+    val dislikedByProfile: Map<String, Set<String>> = emptyMap(),
 ) {
     fun profile(): Profile? = profiles.firstOrNull { it.id == activeProfileId }
 
@@ -114,10 +118,17 @@ data class AppState(
     fun watchlist(): List<WatchItem> =
         activeProfileId?.let { watchlistByProfile[it] }.orEmpty().sortedByDescending { it.addedAt }
 
+    fun liked(): Set<String> =
+        activeProfileId?.let { likedByProfile[it] }.orEmpty()
+
+    fun disliked(): Set<String> =
+        activeProfileId?.let { dislikedByProfile[it] }.orEmpty()
+
     fun continueWatching(): List<ProgressEntry> =
         progress()
             .filter { it.stillWatching }
             .sortedByDescending { it.updatedAt }
+            .distinctBy { "${it.type}|${it.metaId}" }
 
     fun withAddons(list: List<InstalledAddon>): AppState {
         val id = activeProfileId ?: return this
@@ -132,6 +143,16 @@ data class AppState(
     fun withWatchlist(list: List<WatchItem>): AppState {
         val id = activeProfileId ?: return this
         return copy(watchlistByProfile = watchlistByProfile + (id to list))
+    }
+
+    fun withLiked(set: Set<String>): AppState {
+        val id = activeProfileId ?: return this
+        return copy(likedByProfile = likedByProfile + (id to set))
+    }
+
+    fun withDisliked(set: Set<String>): AppState {
+        val id = activeProfileId ?: return this
+        return copy(dislikedByProfile = dislikedByProfile + (id to set))
     }
 }
 
@@ -274,6 +295,8 @@ class LuminaStore(
             put("addons", encodeAddonMap(state.addonsByProfile))
             put("progress", encodeProgressMap(state.progressByProfile))
             put("watchlist", encodeWatchMap(state.watchlistByProfile))
+            put("liked", encodeStringSetMap(state.likedByProfile))
+            put("disliked", encodeStringSetMap(state.dislikedByProfile))
         }
 
         fun decode(root: JSONObject): AppState = AppState(
@@ -282,7 +305,34 @@ class LuminaStore(
             addonsByProfile = decodeAddonMap(root.optJSONObject("addons")),
             progressByProfile = decodeProgressMap(root.optJSONObject("progress")),
             watchlistByProfile = decodeWatchMap(root.optJSONObject("watchlist")),
+            likedByProfile = decodeStringSetMap(root.optJSONObject("liked")),
+            dislikedByProfile = decodeStringSetMap(root.optJSONObject("disliked")),
         )
+
+        private fun encodeStringSetMap(map: Map<String, Set<String>>) = JSONObject().apply {
+            map.forEach { (profileId, items) ->
+                put(profileId, JSONArray().apply { items.forEach { put(it) } })
+            }
+        }
+
+        private fun decodeStringSetMap(obj: JSONObject?): Map<String, Set<String>> {
+            if (obj == null) return emptyMap()
+            return buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val arr = obj.optJSONArray(key)
+                    val set = buildSet {
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                arr.optString(i).takeIf { it.isNotBlank() }?.let { add(it) }
+                            }
+                        }
+                    }
+                    put(key, set)
+                }
+            }
+        }
 
         private fun encodeProfile(profile: Profile) = JSONObject().apply {
             put("id", profile.id)
@@ -321,8 +371,9 @@ class LuminaStore(
             put("tunneledPlayback", settings.tunneledPlayback)
             put("audioOffsetMs", settings.audioOffsetMs.coerceIn(-500, 500))
             put("autoSwitchForSubtitles", settings.autoSwitchForSubtitles)
-            put("skipIntroSeconds", settings.skipIntroSeconds.coerceIn(15, 180))
             put("subtitleBottomPercent", settings.subtitleBottomPercent.coerceIn(0, 30))
+            put("nextEpisodeTriggerMode", if (settings.nextEpisodeTriggerMode == "percent") "percent" else "time")
+            put("nextEpisodeTriggerValue", settings.nextEpisodeTriggerValue)
         }
 
         private fun decodeSettings(item: JSONObject) = Settings(
@@ -346,8 +397,11 @@ class LuminaStore(
             tunneledPlayback = item.optBoolean("tunneledPlayback", false),
             audioOffsetMs = item.optInt("audioOffsetMs", 0).coerceIn(-500, 500),
             autoSwitchForSubtitles = item.optBoolean("autoSwitchForSubtitles", true),
-            skipIntroSeconds = item.optInt("skipIntroSeconds", 85).coerceIn(15, 180),
             subtitleBottomPercent = item.optInt("subtitleBottomPercent", 5).coerceIn(0, 30),
+            nextEpisodeTriggerMode = item.optClean("nextEpisodeTriggerMode")?.takeIf { it == "percent" || it == "time" } ?: "time",
+            nextEpisodeTriggerValue = item.optInt("nextEpisodeTriggerValue", 120).let { v ->
+                if (item.optClean("nextEpisodeTriggerMode") == "percent") v.coerceIn(50, 99) else v.coerceIn(10, 300)
+            },
         )
 
         private fun encodeAddonMap(map: Map<String, List<InstalledAddon>>) = JSONObject().apply {
@@ -418,6 +472,7 @@ class LuminaStore(
             put("updatedAt", entry.updatedAt)
             put("lastUrl", entry.lastUrl ?: JSONObject.NULL)
             put("watched", entry.watched)
+            put("upNext", entry.upNext)
         }
 
         private fun decodeProgressMap(obj: JSONObject?): Map<String, List<ProgressEntry>> {
@@ -446,6 +501,7 @@ class LuminaStore(
             updatedAt = item.optLong("updatedAt"),
             lastUrl = item.optClean("lastUrl"),
             watched = item.optBoolean("watched", false),
+            upNext = item.optBoolean("upNext", false),
         )
 
         private fun encodeWatchMap(map: Map<String, List<WatchItem>>) = JSONObject().apply {

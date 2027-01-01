@@ -1,8 +1,10 @@
 package app.lumina.tv.data
 
 import okhttp3.Cache
+import okhttp3.CacheControl
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -22,7 +24,8 @@ class AddonClient(
         )
         .apply {
             if (cacheDir != null) {
-                cache(Cache(File(cacheDir, "addon_http_cache"), 16L * 1024L * 1024L))
+                cache(Cache(File(cacheDir, "addon_http_cache"), 24L * 1024L * 1024L))
+                addNetworkInterceptor(cacheRewriteInterceptor())
             }
         }
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -32,12 +35,17 @@ class AddonClient(
         .followSslRedirects(true)
         .build(),
 ) {
-    fun get(url: String): String {
-        val request = Request.Builder()
+    fun newClientBuilder(): OkHttpClient.Builder = http.newBuilder()
+
+    fun get(url: String, forceNetwork: Boolean = false): String {
+        val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/json,text/plain,*/*")
             .header("User-Agent", USER_AGENT)
-            .build()
+        if (forceNetwork) {
+            builder.cacheControl(CacheControl.FORCE_NETWORK)
+        }
+        val request = builder.build()
         try {
             http.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
@@ -58,5 +66,22 @@ class AddonClient(
     companion object {
         const val USER_AGENT = "LuminaTV/1.0 (Android TV)"
         private const val MAX_BODY = 5_000_000
+
+        private fun cacheRewriteInterceptor() = Interceptor { chain ->
+            val request = chain.request()
+            val response = chain.proceed(request)
+            if (request.method != "GET" || !response.isSuccessful) return@Interceptor response
+            val path = request.url.encodedPath
+            val maxAgeSeconds = when {
+                path.contains("/meta/") -> 3600
+                path.contains("/catalog/") -> 900
+                else -> return@Interceptor response
+            }
+            response.newBuilder()
+                .removeHeader("Pragma")
+                .removeHeader("Expires")
+                .header("Cache-Control", "public, max-age=$maxAgeSeconds")
+                .build()
+        }
     }
 }

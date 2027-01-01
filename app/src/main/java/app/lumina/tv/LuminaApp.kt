@@ -11,6 +11,7 @@ import coil.memory.MemoryCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.io.File
@@ -32,6 +33,7 @@ class LuminaApp : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader {
         val imageHttp = OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
             .dispatcher(
                 Dispatcher().apply {
                     maxRequests = 32

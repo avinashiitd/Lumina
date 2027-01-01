@@ -1,5 +1,10 @@
 package app.lumina.tv.ui.home
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.BringIntoViewSpec
@@ -15,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -27,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -45,11 +52,13 @@ import androidx.lifecycle.viewModelScope
 import androidx.tv.material3.Text
 import app.lumina.tv.data.LuminaRepository
 import app.lumina.tv.data.ProgressEntry
+import app.lumina.tv.data.RecommendedShelf
 import app.lumina.tv.data.Title
 import app.lumina.tv.ui.LocalRepo
 import app.lumina.tv.ui.RailWidth
 import app.lumina.tv.ui.RegisterContentEntry
 import app.lumina.tv.ui.components.Backdrop
+import app.lumina.tv.ui.components.ContinueActionDialog
 import app.lumina.tv.ui.components.ContinueCard
 import app.lumina.tv.ui.components.EmptyState
 import app.lumina.tv.ui.components.HeroScrim
@@ -70,6 +79,7 @@ import app.lumina.tv.ui.theme.MistDim
 import app.lumina.tv.ui.theme.Overscan
 import app.lumina.tv.ui.theme.Space
 import coil.compose.AsyncImage
+import coil.imageLoader
 import coil.request.ImageRequest
 import coil.size.Precision
 import kotlinx.coroutines.CancellationException
@@ -96,9 +106,12 @@ class HomeViewModel(private val repo: LuminaRepository) : ViewModel() {
     var hero by mutableStateOf<Title?>(null)
     var heroEpisodeLabel by mutableStateOf<String?>(null)
     var continueWatching by mutableStateOf<List<ProgressEntry>>(emptyList())
+    var recommendedShelves by mutableStateOf<List<RecommendedShelf>>(emptyList())
     var rows by mutableStateOf<List<ShelfRow>>(emptyList())
     var generation by mutableIntStateOf(0)
     private var boundProfile: String? = null
+    private var lastRecSig: String? = null
+    private var recJob: Job? = null
     private val loaded = mutableSetOf<String>()
     private val metaById = mutableMapOf<String, Title>()
     private val metaInFlight = mutableSetOf<String>()
@@ -115,12 +128,35 @@ class HomeViewModel(private val repo: LuminaRepository) : ViewModel() {
                     heroEpisodeLabel = null
                     loaded.clear()
                     rows = emptyList()
+                    recommendedShelves = emptyList()
+                    lastRecSig = null
                     generation++
                 }
                 profileName = state.profile()?.name.orEmpty()
                 continueWatching = state.continueWatching()
                 publishShelf(state)
+                scheduleRecommendations(state)
             }
+        }
+    }
+
+    private fun scheduleRecommendations(state: app.lumina.tv.data.AppState) {
+        val sig = listOf(
+            state.activeProfileId,
+            state.progress().take(12).joinToString(",") { "${it.metaId}:${it.watched}:${it.resumeFraction > 0.2f}" },
+            state.watchlist().take(12).joinToString(",") { it.metaId },
+            state.liked().size,
+            state.liked().hashCode(),
+            state.disliked().size,
+            state.disliked().hashCode(),
+        ).joinToString("|")
+        if (sig == lastRecSig) return
+        lastRecSig = sig
+        recJob?.cancel()
+        recJob = viewModelScope.launch {
+            delay(250L)
+            val built = runCatching { repo.personalizedShelves() }.getOrDefault(emptyList())
+            recommendedShelves = built
         }
     }
 
@@ -255,8 +291,37 @@ fun HomeScreen(
     onOpenProgress: (ProgressEntry) -> Unit,
     onOpenAddons: () -> Unit = {},
 ) {
-    val appState by LocalRepo.current.state.collectAsState()
+    val repo = LocalRepo.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val appState by repo.state.collectAsState()
     val cardStyle = cardStyleFor(appState.settings().posterScale)
+    var menuEntry by remember { mutableStateOf<ProgressEntry?>(null) }
+    val continueListState = rememberLazyListState()
+    val rowStates = remember(vm.generation) { mutableMapOf<String, LazyListState>() }
+    val prefetchedShelves = remember(vm.generation) { mutableSetOf<String>() }
+
+    fun prefetchImage(url: String?, width: Int, height: Int) {
+        if (url.isNullOrBlank()) return
+        context.imageLoader.enqueue(
+            ImageRequest.Builder(context)
+                .data(url)
+                .size(width, height)
+                .precision(Precision.INEXACT)
+                .build(),
+        )
+    }
+
+    LaunchedEffect(vm.rows, cardStyle.key) {
+        vm.rows.take(3).forEach { row ->
+            if (row.items.isNotEmpty() && prefetchedShelves.add("${row.key}|${cardStyle.key}")) {
+                row.items.take(8).forEach { title ->
+                    val art = if (cardStyle.landscape) (title.background ?: title.poster) else title.poster
+                    prefetchImage(art, cardStyle.decodeWidth, cardStyle.decodeHeight)
+                }
+            }
+        }
+    }
 
     // Where focus was when the viewer left, so returning from Details lands on the same poster.
     // Only read from effects and callbacks, so moving focus never recomposes the whole screen.
@@ -267,11 +332,13 @@ fun HomeScreen(
 
     fun defaultRow(): String? = when {
         vm.continueWatching.isNotEmpty() -> CONTINUE
+        vm.recommendedShelves.any { it.items.isNotEmpty() } -> vm.recommendedShelves.first { it.items.isNotEmpty() }.key
         else -> vm.rows.firstOrNull { it.items.isNotEmpty() }?.key
     }
     fun entry(): Pair<String, Int>? {
         val savedValid = lastRow.isNotEmpty() && (
             (lastRow == CONTINUE && lastIndex < vm.continueWatching.size) ||
+                vm.recommendedShelves.any { it.key == lastRow && lastIndex < it.items.size } ||
                 vm.rows.any { it.key == lastRow && lastIndex < it.items.size }
             )
         if (savedValid) return lastRow to lastIndex
@@ -338,18 +405,19 @@ fun HomeScreen(
                     verticalArrangement = Arrangement.spacedBy(Space.Xs),
                 ) {
                     if (vm.continueWatching.isNotEmpty()) {
-                        item(key = CONTINUE) {
+                        item(key = CONTINUE, contentType = "continue") {
                             Column {
                                 SectionTitle("Continue watching", Modifier.padding(start = Overscan.Start, bottom = Space.Xs))
                                 CompositionLocalProvider(LocalBringIntoViewSpec provides alongRow) {
                                     LazyRow(
-                                        state = rememberLazyListState(),
+                                        state = continueListState,
                                         contentPadding = PaddingValues(start = Overscan.Start, end = Overscan.Horizontal, top = Space.Sm, bottom = Space.Sm),
                                         horizontalArrangement = Arrangement.spacedBy(Space.Md),
                                     ) {
                                         itemsIndexed(
                                             vm.continueWatching,
                                             key = { index, entry -> "continue|$index|${entry.metaId}|${entry.videoId}" },
+                                            contentType = { _, _ -> "continue-card" },
                                         ) { index, entry ->
                                             val episode = episodeTitle(entry)
                                             val left = timeLeft(entry)
@@ -361,6 +429,7 @@ fun HomeScreen(
                                                 progress = entry.resumeFraction,
                                                 width = Dims.ContinueWidth,
                                                 onClick = { onOpenProgress(entry) },
+                                                onLongClick = { menuEntry = entry },
                                                 modifier = Modifier
                                                     .focusRequester(requesterFor(CONTINUE, index))
                                                     .onFocusChanged { state ->
@@ -386,7 +455,52 @@ fun HomeScreen(
                             }
                         }
                     }
-                    itemsIndexed(vm.rows, key = { _, row -> row.key }) { _, row ->
+                    itemsIndexed(vm.recommendedShelves, key = { _, shelf -> shelf.key }, contentType = { _, _ -> "shelf" }) { _, shelf ->
+                        Column {
+                            SectionTitle(shelf.title, Modifier.padding(start = Overscan.Start, end = Overscan.Horizontal, bottom = Space.Xs))
+                            CompositionLocalProvider(LocalBringIntoViewSpec provides alongRow) {
+                                val shelfState = rowStates.getOrPut(shelf.key) { LazyListState() }
+                                LazyRow(
+                                    state = shelfState,
+                                    contentPadding = PaddingValues(start = Overscan.Start, end = Overscan.Horizontal, top = Space.Sm, bottom = Space.Sm),
+                                    horizontalArrangement = Arrangement.spacedBy(Space.Md),
+                                ) {
+                                    itemsIndexed(
+                                        shelf.items,
+                                        key = { index, title -> "${shelf.key}|${title.id}|$index" },
+                                        contentType = { _, _ -> "poster-tile" },
+                                    ) { index, title ->
+                                        PosterTile(
+                                            name = title.name,
+                                            poster = if (cardStyle.landscape) (title.background ?: title.poster) else title.poster,
+                                            onClick = { onOpen(title) },
+                                            width = cardStyle.width,
+                                            ratio = cardStyle.ratio,
+                                            decodeWidth = cardStyle.decodeWidth,
+                                            decodeHeight = cardStyle.decodeHeight,
+                                            showTitleOverlay = cardStyle.landscape,
+                                            modifier = Modifier
+                                                .focusRequester(requesterFor(shelf.key, index))
+                                                .onFocusChanged { state ->
+                                                    if (state.isFocused) {
+                                                        lastRow = shelf.key
+                                                        lastIndex = index
+                                                        vm.focus(title, shelf.reasons[title.id])
+                                                        prefetchImage(title.background ?: title.poster, 1280, 720)
+                                                        for (ahead in 1..4) {
+                                                            val next = shelf.items.getOrNull(index + ahead) ?: break
+                                                            val art = if (cardStyle.landscape) (next.background ?: next.poster) else next.poster
+                                                            prefetchImage(art, cardStyle.decodeWidth, cardStyle.decodeHeight)
+                                                        }
+                                                    }
+                                                },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    itemsIndexed(vm.rows, key = { _, row -> row.key }, contentType = { _, _ -> "shelf" }) { _, row ->
                         Column {
                             SectionTitle(row.title, Modifier.padding(start = Overscan.Start, end = Overscan.Horizontal, bottom = Space.Xs))
                             val failed = row.error != null && row.items.isEmpty()
@@ -430,12 +544,17 @@ fun HomeScreen(
                                     modifier = Modifier.padding(start = Overscan.Start, top = Space.Sm, bottom = Space.Sm),
                                 )
                                 else -> CompositionLocalProvider(LocalBringIntoViewSpec provides alongRow) {
+                                    val shelfState = rowStates.getOrPut(row.key) { LazyListState() }
                                     LazyRow(
-                                        state = rememberLazyListState(),
+                                        state = shelfState,
                                         contentPadding = PaddingValues(start = Overscan.Start, end = Overscan.Horizontal, top = Space.Sm, bottom = Space.Sm),
                                         horizontalArrangement = Arrangement.spacedBy(Space.Md),
                                     ) {
-                                        itemsIndexed(row.items, key = { index, title -> "${row.key}|${title.id}|$index" }) { index, title ->
+                                        itemsIndexed(
+                                            row.items,
+                                            key = { index, title -> "${row.key}|${title.id}|$index" },
+                                            contentType = { _, _ -> "poster-tile" },
+                                        ) { index, title ->
                                             PosterTile(
                                                 name = title.name,
                                                 poster = if (cardStyle.landscape) (title.background ?: title.poster) else title.poster,
@@ -452,13 +571,19 @@ fun HomeScreen(
                                                             lastRow = row.key
                                                             lastIndex = index
                                                             vm.focus(title)
+                                                            prefetchImage(title.background ?: title.poster, 1280, 720)
+                                                            for (ahead in 1..4) {
+                                                                val next = row.items.getOrNull(index + ahead) ?: break
+                                                                val art = if (cardStyle.landscape) (next.background ?: next.poster) else next.poster
+                                                                prefetchImage(art, cardStyle.decodeWidth, cardStyle.decodeHeight)
+                                                            }
                                                             if (index >= row.items.lastIndex - 3) vm.loadMore(row.key)
                                                         }
                                                     },
                                             )
                                         }
                                         if (row.loadingMore) {
-                                            item(key = "${row.key}|more") {
+                                            item(key = "${row.key}|more", contentType = "skeleton") {
                                                 PosterSkeletonRow(count = 2, width = cardStyle.width, ratio = cardStyle.ratio)
                                             }
                                         }
@@ -469,6 +594,26 @@ fun HomeScreen(
                     }
                 }
             }
+        }
+        menuEntry?.let { entry ->
+            val title = Title(
+                id = entry.metaId,
+                type = entry.type,
+                name = entry.name,
+                poster = entry.poster,
+                background = entry.background,
+            )
+            ContinueActionDialog(
+                entry = entry,
+                onDetails = { onOpen(title) },
+                onMarkWatched = {
+                    scope.launch { repo.markWatched(title) }
+                },
+                onRemove = {
+                    scope.launch { repo.removeFromContinueWatching(entry.metaId, entry.type) }
+                },
+                onDismiss = { menuEntry = null },
+            )
         }
     }
 }
@@ -512,63 +657,73 @@ private fun rememberSettledHero(vm: HomeViewModel): Title? {
 @Composable
 private fun HeroCopy(hero: Title?, watchLabel: String?) {
     val context = LocalContext.current
-    Column(
-        Modifier
+    AnimatedContent(
+        targetState = hero to watchLabel,
+        transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(90)) },
+        contentKey = { (targetHero, targetLabel) -> "${targetHero?.id}|${targetHero?.logo}|${targetHero?.imdbRating}|${targetHero?.contentRating}|${targetHero?.description?.take(24)}|$targetLabel" },
+        label = "hero-copy",
+        modifier = Modifier
             .fillMaxWidth()
             .height(HeroCopyHeight)
-            .padding(start = Overscan.Start, end = Overscan.Horizontal, top = 20.dp),
-    ) {
-        Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.CenterStart) {
-            val logo = hero?.logo
-            if (!logo.isNullOrBlank()) {
-                val logoRequest = remember(logo) {
-                    ImageRequest.Builder(context)
-                        .data(logo)
-                        .size(520, 108)
-                        .precision(Precision.INEXACT)
-                        .crossfade(120)
-                        .build()
+            .padding(start = Overscan.Start, end = Overscan.Horizontal, top = 14.dp),
+    ) { (shownHero, shownLabel) ->
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.CenterStart) {
+                val logo = shownHero?.logo
+                if (!logo.isNullOrBlank()) {
+                    val logoRequest = remember(logo) {
+                        ImageRequest.Builder(context)
+                            .data(logo)
+                            .size(520, 108)
+                            .precision(Precision.INEXACT)
+                            .crossfade(120)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = logoRequest,
+                        contentDescription = shownHero.name,
+                        contentScale = ContentScale.Fit,
+                        alignment = Alignment.CenterStart,
+                        modifier = Modifier.height(46.dp).width(340.dp),
+                    )
+                } else {
+                    Text(
+                        shownHero?.name ?: "Lumina",
+                        color = Mist,
+                        style = LuminaType.Display,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                AsyncImage(
-                    model = logoRequest,
-                    contentDescription = hero?.name,
-                    contentScale = ContentScale.Fit,
-                    alignment = Alignment.CenterStart,
-                    modifier = Modifier.height(46.dp).width(340.dp),
-                )
-            } else {
-                Text(
-                    hero?.name ?: "Lumina",
-                    color = Mist,
-                    style = LuminaType.Display,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
-        }
-        if (!watchLabel.isNullOrBlank()) {
-            Text(
-                watchLabel,
-                color = Amber,
-                style = LuminaType.Label,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 2.dp),
-            )
-        }
-        if (hero != null) {
-            MetaChips(hero, Modifier.padding(top = Space.Xxs))
-        }
-        val description = hero?.description
-        if (!description.isNullOrBlank()) {
-            Text(
-                description,
-                color = Mist.copy(alpha = 0.90f),
-                style = LuminaType.BodySmall,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth(0.58f).padding(top = Space.Xxs),
-            )
+            Box(Modifier.fillMaxWidth().height(20.dp), contentAlignment = Alignment.CenterStart) {
+                if (!shownLabel.isNullOrBlank()) {
+                    Text(
+                        shownLabel,
+                        color = Amber,
+                        style = LuminaType.Label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Box(Modifier.fillMaxWidth().height(28.dp), contentAlignment = Alignment.CenterStart) {
+                if (shownHero != null) {
+                    MetaChips(shownHero)
+                }
+            }
+            Box(Modifier.fillMaxWidth(0.58f).height(44.dp).padding(top = Space.Xxs), contentAlignment = Alignment.TopStart) {
+                val description = shownHero?.description
+                if (!description.isNullOrBlank()) {
+                    Text(
+                        description,
+                        color = Mist.copy(alpha = 0.90f),
+                        style = LuminaType.BodySmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }
@@ -584,7 +739,7 @@ private fun Modifier.bleedBehindRail(): Modifier = layout { measurable, constrai
 private const val CONTINUE = "continue"
 private const val HeroSettleMs = 200L
 private const val MetaDebounceMs = 280L
-private val HeroCopyHeight = 178.dp
+private val HeroCopyHeight = 160.dp
 
 /** Room above a pinned poster for its shelf title, so the title stays on screen when a row is pinned. */
 private val ShelfLead = 46.dp
@@ -625,8 +780,11 @@ private fun enrich(base: Title, incoming: Title): Title {
 private fun episodeTitle(entry: ProgressEntry): String? =
     if (entry.season != null && entry.episode != null) "S${entry.season} E${entry.episode}" else entry.videoTitle
 
-private fun timeLeft(entry: ProgressEntry): String? =
-    if (entry.durationMs > entry.positionMs) "${(entry.durationMs - entry.positionMs).asClockLeft()} left" else null
+private fun timeLeft(entry: ProgressEntry): String? = when {
+    entry.upNext -> "Up next"
+    entry.durationMs > entry.positionMs -> "${(entry.durationMs - entry.positionMs).asClockLeft()} left"
+    else -> null
+}
 
 private fun catalogLabel(name: String, type: String): String {
     val kind = when (type) {

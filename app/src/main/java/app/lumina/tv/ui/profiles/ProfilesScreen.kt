@@ -50,6 +50,7 @@ import app.lumina.tv.data.AppState
 import app.lumina.tv.data.LuminaRepository
 import app.lumina.tv.data.Profile
 import app.lumina.tv.ui.RegisterContentEntry
+import app.lumina.tv.ui.components.ConfirmButton
 import app.lumina.tv.ui.components.LuminaButton
 import app.lumina.tv.ui.components.TvField
 import app.lumina.tv.ui.requestFocusWhenReady
@@ -297,9 +298,13 @@ fun ProfilesScreen(repo: LuminaRepository, state: AppState, gate: Boolean, onEnt
                         LuminaButton("Remove PIN", onClick = { openPin(active, PinMode.Remove, "") })
                     }
                     if (state.profiles.size > 1) {
-                        LuminaButton("Remove ${active.name}", danger = true, onClick = {
+                        ConfirmButton(
+                            label = "Remove ${active.name}",
+                            confirmLabel = "Press again to remove",
+                            compact = false,
+                        ) {
                             scope.launch { repo.removeProfile(active.id) }
-                        })
+                        }
                     }
                 }
             }

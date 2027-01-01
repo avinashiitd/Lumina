@@ -5,6 +5,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -33,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +49,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -83,6 +91,7 @@ import app.lumina.tv.ui.components.PosterImage
 import app.lumina.tv.ui.components.ProgressBar
 import app.lumina.tv.ui.components.SectionTitle
 import app.lumina.tv.ui.components.Spinner
+import app.lumina.tv.ui.components.rememberShimmerBrush
 import app.lumina.tv.ui.releaseLabel
 import app.lumina.tv.ui.requestFocusWhenReady
 import app.lumina.tv.ui.theme.Amber
@@ -115,10 +124,14 @@ class DetailsViewModel(
     private val type: String,
     private val id: String,
 ) : ViewModel() {
-    var title by mutableStateOf<Title?>(null)
-    var loading by mutableStateOf(true)
+    private val seeded: Title? = repo.peekTitle(type, id)
+    var title by mutableStateOf<Title?>(seeded)
+    var loading by mutableStateOf(seeded == null)
+    var metaLoading by mutableStateOf(true)
     var error by mutableStateOf<String?>(null)
     var saved by mutableStateOf(false)
+    var liked by mutableStateOf(false)
+    var disliked by mutableStateOf(false)
     var progress by mutableStateOf<ProgressEntry?>(null)
     var progressEntries by mutableStateOf<List<ProgressEntry>>(emptyList())
     var watchedTitle by mutableStateOf(false)
@@ -128,19 +141,50 @@ class DetailsViewModel(
     var related by mutableStateOf<List<Title>>(emptyList())
 
     init {
+        applyLibrary(repo.state.value, pickSeason = true)
         viewModelScope.launch {
-            title = runCatching { repo.meta(type, id) }.getOrNull()
-            if (title == null) error = "Couldn't load this title."
-            title?.let { loaded -> related = runCatching { repo.similar(loaded) }.getOrDefault(emptyList()) }
-            applyLibrary(repo.state.value, pickSeason = true)
-            loading = false
             repo.state.collect { applyLibrary(it, pickSeason = false) }
+        }
+        viewModelScope.launch {
+            val loaded = runCatching { repo.meta(type, id) }.getOrNull()
+            if (loaded != null) {
+                title = loaded
+                applyLibrary(repo.state.value, pickSeason = true)
+            } else if (title == null) {
+                error = "Couldn't load this title."
+            }
+            loading = false
+            metaLoading = false
+            val resolved = title ?: return@launch
+            launch {
+                related = runCatching { repo.similar(resolved) }.getOrDefault(emptyList())
+            }
+            launch {
+                if (resolved.contentRating.isNullOrBlank()) {
+                    val cert = runCatching {
+                        repo.certificateFor(resolved.type, resolved.name, resolved.year ?: resolved.released, resolved.id)
+                    }.getOrNull()
+                    if (!cert.isNullOrBlank() && title?.id == resolved.id) {
+                        title = title?.copy(contentRating = cert)
+                    }
+                }
+            }
         }
     }
 
     fun toggleSaved() {
         val current = title ?: return
         viewModelScope.launch { repo.toggleWatch(current) }
+    }
+
+    fun toggleLike() {
+        val current = title ?: return
+        viewModelScope.launch { repo.toggleLike(current) }
+    }
+
+    fun toggleDislike() {
+        val current = title ?: return
+        viewModelScope.launch { repo.toggleDislike(current) }
     }
 
     fun markWatched() {
@@ -152,6 +196,9 @@ class DetailsViewModel(
 
     private fun applyLibrary(state: app.lumina.tv.data.AppState, pickSeason: Boolean) {
         saved = state.watchlist().any { it.metaId == id && it.type == type && it.listName.equals("Watchlist", true) }
+        val feedbackKey = app.lumina.tv.data.RecommendationEngine.itemKey(type, id)
+        liked = feedbackKey in state.liked()
+        disliked = feedbackKey in state.disliked()
         progressEntries = state.progress().filter { it.metaId == id }
         progress = progressEntries.maxByOrNull { it.updatedAt }
         watchedTitle = progressEntries.any { it.watched }
@@ -169,19 +216,12 @@ class DetailsViewModel(
 
     fun playTarget(): Episode? = title?.defaultEpisode(progress?.videoId)
 
-    suspend fun openPlayerOrStreams(
-        context: android.content.Context,
-        episode: Episode?,
-        resumeMs: Long,
-        nav: (Route) -> Unit,
-        replace: Boolean,
-    ) {
-        val current = title ?: return
-        // Movies always resolve against their root meta ID rather than any video entry.
+    fun streamsRoute(episode: Episode?, resumeMs: Long): Route.Streams? {
+        val current = title ?: return null
         val effectiveEpisode = if (current.type.equals("movie", ignoreCase = true)) null else episode
         val videoId = effectiveEpisode?.id ?: current.id
         val upcoming = if (effectiveEpisode != null) current.upcomingAfter(videoId) else emptyList()
-        val route = Route.Streams(
+        return Route.Streams(
             type = current.type,
             metaId = current.id,
             videoId = videoId,
@@ -194,6 +234,20 @@ class DetailsViewModel(
             resumeMs = resumeMs,
             upcoming = upcoming,
         )
+    }
+
+    suspend fun openPlayerOrStreams(
+        context: android.content.Context,
+        episode: Episode?,
+        resumeMs: Long,
+        nav: (Route) -> Unit,
+        replace: Boolean,
+    ) {
+        val current = title ?: return
+        val route = streamsRoute(episode, resumeMs) ?: return
+        val effectiveEpisode = if (current.type.equals("movie", ignoreCase = true)) null else episode
+        val videoId = route.videoId
+        val upcoming = route.upcoming
         // Autoplay is off by default: open Sources immediately so streams appear live.
         val settings = repo.state.value.settings()
         if (!settings.autoplayFirstStream) {
@@ -298,7 +352,7 @@ class DetailsViewModel(
     }
 }
 
-private val HeroHeight = 312.dp
+private val HeroHeight = 276.dp
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -309,6 +363,8 @@ fun DetailsScreen(
 ) {
     val title = vm.title
     val repo = LocalRepo.current
+    val appState by repo.state.collectAsState()
+    val autoplayEnabled = appState.settings().autoplayFirstStream
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val playFocus = remember { FocusRequester() }
@@ -352,11 +408,29 @@ fun DetailsScreen(
         listState.scrollToItem(0)
         playFocus.requestFocusWhenReady()
     }
+    val resumeLeftLabel = resume?.let { entry ->
+        val leftMs = (entry.durationMs - entry.positionMs).coerceAtLeast(0L)
+        if (leftMs > 0L) {
+            val mins = (leftMs / 60_000L).coerceAtLeast(1L)
+            if (mins >= 60L) "${mins / 60L}h ${mins % 60L}m left" else "${mins}m left"
+        } else null
+    }
     val playLabel = when {
         vm.busy -> "Finding stream…"
-        resume != null && targetSeason != null -> "Resume S$targetSeason E$targetEpisode"
+        resume != null && targetSeason != null ->
+            listOfNotNull("Resume S$targetSeason E$targetEpisode", resumeLeftLabel).joinToString(" · ")
+        resume != null ->
+            listOfNotNull("Resume", resumeLeftLabel).joinToString(" · ")
         targetSeason != null && title.type == "series" -> "Play S$targetSeason E$targetEpisode"
         else -> "Play"
+    }
+    var pendingSeason by remember(title.id) { mutableIntStateOf(vm.season) }
+    LaunchedEffect(vm.season) { pendingSeason = vm.season }
+    LaunchedEffect(pendingSeason) {
+        if (pendingSeason != vm.season) {
+            kotlinx.coroutines.delay(150L)
+            vm.season = pendingSeason
+        }
     }
     val watchLabel = if (vm.saved) "In watchlist" else "Add to watchlist"
     val watchedLabel = if (vm.watchedTitle) "Watched" else "Mark watched"
@@ -433,6 +507,15 @@ fun DetailsScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.fillMaxWidth(0.62f).padding(top = Space.Xs),
                             )
+                        } else if (vm.metaLoading) {
+                            val shimmer = rememberShimmerBrush()
+                            Column(
+                                Modifier.fillMaxWidth(0.56f).padding(top = Space.Xs),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(Modifier.fillMaxWidth().height(12.dp).clip(RoundedCornerShape(4.dp)).background(shimmer))
+                                Box(Modifier.fillMaxWidth(0.75f).height(12.dp).clip(RoundedCornerShape(4.dp)).background(shimmer))
+                            }
                         }
                         if (title.director.isNotEmpty()) {
                             Text(
@@ -461,7 +544,10 @@ fun DetailsScreen(
                             }
                         }
                         Row(
-                            Modifier.padding(top = Space.Md, bottom = Space.Xs),
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(top = Space.Md, bottom = Space.Xs),
                             horizontalArrangement = Arrangement.spacedBy(Space.Sm),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -479,8 +565,35 @@ fun DetailsScreen(
                                     }
                                 },
                             )
+                            if (resume != null) {
+                                LuminaButton(
+                                    "Restart",
+                                    onFocused = revealHero,
+                                    onClick = {
+                                        if (!vm.busy) {
+                                            scope.launch {
+                                                vm.openPlayerOrStreams(context, target, 0L, onPlay, replace = false)
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                            if (autoplayEnabled) {
+                                LuminaButton(
+                                    "Sources",
+                                    icon = "list",
+                                    onFocused = revealHero,
+                                    onClick = {
+                                        if (!vm.busy) {
+                                            vm.streamsRoute(target, resume?.positionMs ?: 0L)?.let(onPlay)
+                                        }
+                                    },
+                                )
+                            }
                             LuminaButton(watchLabel, icon = "bookmark", accent = vm.saved, onFocused = revealHero, onClick = vm::toggleSaved)
                             LuminaButton(watchedLabel, icon = "check", accent = vm.watchedTitle, onFocused = revealHero, onClick = vm::markWatched)
+                            LuminaChip(if (vm.liked) "Liked" else "Like", selected = vm.liked, onFocused = revealHero, onClick = vm::toggleLike)
+                            LuminaChip(if (vm.disliked) "Hidden" else "Not for me", selected = vm.disliked, onFocused = revealHero, onClick = vm::toggleDislike)
                         }
                         val note = vm.message
                         if (!note.isNullOrBlank()) {
@@ -498,10 +611,19 @@ fun DetailsScreen(
                             items(seasons) { item ->
                                 LuminaChip(
                                     if (item == 0) "Specials" else "Season $item",
-                                    selected = vm.season == item,
-                                    onClick = { vm.season = item },
+                                    selected = pendingSeason == item,
+                                    modifier = Modifier.onPreviewKeyEvent { event ->
+                                        if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown && pendingSeason != vm.season) {
+                                            vm.season = pendingSeason
+                                        }
+                                        false
+                                    },
+                                    onClick = {
+                                        pendingSeason = item
+                                        vm.season = item
+                                    },
                                     onFocused = { focused ->
-                                        if (focused && vm.season != item) vm.season = item
+                                        if (focused) pendingSeason = item
                                     },
                                 )
                             }
@@ -728,14 +850,14 @@ private fun PersonChip(name: String, onClick: () -> Unit) {
     val initial = name.trim().firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "?"
     Column(
         Modifier
-            .width(104.dp)
+            .width(92.dp)
             .semantics { contentDescription = name }
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(
             Modifier
-                .size(80.dp)
+                .size(68.dp)
                 .luminaFocus(focused, Radius.Pill, FocusStyle.CardScale)
                 .clip(CircleShape)
                 .background(if (focused) Amber else InkCard),

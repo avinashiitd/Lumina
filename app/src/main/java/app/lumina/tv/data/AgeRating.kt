@@ -5,6 +5,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -102,14 +103,31 @@ internal class CertificateLookup(
         .readTimeout(3, TimeUnit.SECONDS)
         .callTimeout(3, TimeUnit.SECONDS)
         .build(),
+    private val cacheFile: File? = null,
 ) {
     private val cache = ConcurrentHashMap<String, String>()
+    private val diskLock = Any()
+
+    init {
+        Thread({ loadFromDisk() }, "cert-cache-load").apply {
+            isDaemon = true
+            start()
+        }
+    }
 
     fun cached(id: String): String? = cache[idKey(id)]?.takeIf { it.isNotEmpty() }
 
     fun remember(id: String, rating: String) {
         val token = mpaToken(rating) ?: return
-        if (id.isNotBlank()) cache[idKey(id)] = token
+        if (id.isNotBlank()) {
+            val prev = cache.put(idKey(id), token)
+            if (prev != token) {
+                Thread({ persistToDisk() }, "cert-cache-save").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+        }
     }
 
     fun lookup(type: String, name: String, year: String?, id: String): String? {
@@ -124,8 +142,45 @@ internal class CertificateLookup(
         val body = fetch(trimmed) ?: return null
         val rating = pickCertificate(type, trimmed, year, parseJustWatch(body)).orEmpty()
         cache[queryKey] = rating
-        if (rating.isNotEmpty()) remember(id, rating)
+        if (rating.isNotEmpty()) {
+            cache[idKey(id)] = rating
+        }
+        persistToDisk()
         return rating.takeIf { it.isNotEmpty() }
+    }
+
+    private fun loadFromDisk() {
+        val file = cacheFile ?: return
+        if (!file.exists()) return
+        runCatching {
+            val json = JSONObject(file.readText())
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                cache[key] = json.optString(key, "")
+            }
+        }
+    }
+
+    private fun persistToDisk() {
+        val file = cacheFile ?: return
+        synchronized(diskLock) {
+            runCatching {
+                if (cache.size > MAX_PERSISTED_ENTRIES) {
+                    val keep = cache.entries.take(MAX_PERSISTED_ENTRIES / 2).associate { it.key to it.value }
+                    cache.clear()
+                    cache.putAll(keep)
+                }
+                val json = JSONObject()
+                cache.forEach { (k, v) -> json.put(k, v) }
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(json.toString())
+                if (!tmp.renameTo(file)) {
+                    file.writeText(json.toString())
+                    tmp.delete()
+                }
+            }
+        }
     }
 
     private fun fetch(title: String): String? {
@@ -150,6 +205,7 @@ internal class CertificateLookup(
     private fun idKey(id: String) = "id:$id"
 
     private companion object {
+        const val MAX_PERSISTED_ENTRIES = 1200
         const val ENDPOINT = "https://apis.justwatch.com/graphql"
         const val QUERY =
             "query(\$s:String!){ popularTitles(country:\"US\", language:\"en\", first:8, filter:{searchQuery:\$s}) { edges { node { objectType content(country:\"US\", language:\"en\") { title ageCertification originalReleaseYear } } } } }"

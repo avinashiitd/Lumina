@@ -30,8 +30,14 @@ data class CatalogDef(
     val genreOptions: List<String>
         get() = extras.firstOrNull { it.name == "genre" }?.options.orEmpty()
 
+    val genreRequired: Boolean
+        get() = requiredExtras.any { it == "genre" }
+
     val discoverReady: Boolean
         get() = genreOptions.isNotEmpty() && requiredExtras.all { it == "genre" }
+
+    val discoverBrowsable: Boolean
+        get() = requiredExtras.all { it == "genre" }
 }
 
 data class ResourceSpec(

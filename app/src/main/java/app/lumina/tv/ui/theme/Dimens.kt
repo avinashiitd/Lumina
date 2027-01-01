@@ -40,7 +40,7 @@ object Dims {
     val ListRow = 56.dp
     val PosterWidth = 140.dp
     val PosterWidthLarge = 174.dp
-    val ContinueWidth = 296.dp
+    val ContinueWidth = 264.dp
     val EpisodeThumb = 196.dp
 }
 
@@ -49,7 +49,7 @@ object FocusStyle {
     val RingWidth = 3.dp
     val HaloWidth = 6.dp
     val GlowElevation = 0.dp
-    const val CardScale = 1.07f
+    const val CardScale = 1.05f
     const val ButtonScale = 1.05f
     const val RowScale = 1.015f
 }
