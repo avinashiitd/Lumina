@@ -1,5 +1,14 @@
 # Changelog — Lumina (`app.lumina.tv` & `app.lumina.mobile`)
 
+## Lumina Mobile v1.3.6 (`versionCode = 10`) — 2027-01-01
+
+### Offline Downloads — Size Guard & Quality Controls (Mobile)
+- **100 MB Minimum File-Size Check**: Filters out known `< 100 MB` streams, probes HTTP `Content-Length` (`HEAD` with `Range: bytes=0-0` fallback) before starting downloads, skips debrid placeholder/info clips automatically, and rejects any download whose response or finished file is under 100 MB.
+- **Download Quality Picker (`4K`, `1080p`, `720p`)**: Offers available quality tiers with estimated file sizes when downloading movies, episodes, or seasons, plus an inline toggle to save the selection as the default for your current network.
+- **Separate Wi-Fi & Mobile Data Defaults**: Added **Download quality (Wi-Fi)** and **Download quality (Mobile data)** (`Ask every time`, `4K`, `1080p`, `720p`) under **Settings › Playback**, with automatic fallback to the closest available tier when a title lacks the chosen resolution.
+
+---
+
 ## Lumina TV v2.8.4 (`versionCode = 30`) & Lumina Mobile v1.3.5 (`versionCode = 9`) — 2027-01-01
 
 ### Discover — Sports & Dynamic Add-on Catalogs (TV & Mobile)

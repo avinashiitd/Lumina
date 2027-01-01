@@ -1,7 +1,7 @@
 # Lumina — Android TV & Mobile
 
 - **Lumina TV (`app.lumina.tv`)**: `v2.8.4` (`versionCode = 30`) — 10-foot Android TV edition (this repository)
-- **Lumina Mobile (`app.lumina.mobile`)**: `v1.3.5` (`versionCode = 9`) — Touch-first Android smartphone edition (APK included in GitHub Releases)
+- **Lumina Mobile (`app.lumina.mobile`)**: `v1.3.6` (`versionCode = 10`) — Touch-first Android smartphone edition (APK included in GitHub Releases)
 
 Native Android TV and Android Mobile media player for Stremio-compatible add-ons, built with Kotlin, Jetpack Compose, Media3 ExoPlayer (`1.11.1`), OkHttp (`4.12.0`), Coil (`2.7.0`), and ZXing (`3.5.3`).
 
@@ -14,7 +14,7 @@ Grab the latest signed APKs from the **Releases** section of this repository:
 | Edition | Package ID | Latest Version | APK |
 | --- | --- | --- | --- |
 | **Lumina TV** (Android TV / Google TV) | `app.lumina.tv` | `v2.8.4` (`versionCode 30`) | `LuminaTV-v2.8.4.apk` |
-| **Lumina Mobile** (Android Phones & Tablets) | `app.lumina.mobile` | `v1.3.5` (`versionCode 9`) | `LuminaMobile-v1.3.5.apk` |
+| **Lumina Mobile** (Android Phones & Tablets) | `app.lumina.mobile` | `v1.3.6` (`versionCode 10`) | `LuminaMobile-v1.3.6.apk` |
 
 ## Screenshots
 
@@ -101,6 +101,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full release notes.
 
 | Version | `versionCode` | Highlights |
 | --- | --- | --- |
+| `v1.3.6` | 10 | **Smart Offline Downloads**: 100 MB minimum file-size check (HTTP `HEAD`/`Range` pre-flight + runtime/post-download guard) to skip tiny debrid placeholder clips automatically; download quality picker (`4K`, `1080p`, `720p`) with size hints; separate **Download quality (Wi-Fi)** and **Download quality (Mobile data)** defaults in **Settings › Playback** and inline inside the picker. |
 | `v1.3.5` | 9 | **Dynamic Sports & Live Discover**: Automatic **Sports** tab (plus **Live TV** / **Channels** / custom types), **Feed** catalog switcher, **Sport** filter picker, live refresh on add-on changes, and backdrop artwork fallback. |
 | `v1.3.4` | 8 | P1 mobile proportions & touch ergonomics pass: compacted Home hero (`340dp → 232dp`) and Details backdrop (`276dp → 228dp`), 5-tile Details action bar, `38dp` circular download buttons, pull-to-refresh on Home & Discover, Search auto-focus + inline clear, offline-first Continue Watching, taller Player seek bar (`46dp`) & drawer dropdown rows. |
 | `v1.0.1–1.3.3` | 2–7 | Offline downloads, mobile UI refinements, and parity updates through `v1.3.3`. |
